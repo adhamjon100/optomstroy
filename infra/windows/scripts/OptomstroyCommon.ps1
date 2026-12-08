@@ -646,7 +646,7 @@ function Write-OpsSecretValue([string]$Path, [string]$Value, [switch]$Force) {
     if (Test-Path -LiteralPath $Path) {
         $old = [System.IO.File]::ReadAllText($Path, $enc)
         if ($old -ceq $Value -or $old.TrimEnd("`r", "`n") -ceq $Value) { return 'unchanged' }
-        if (-not $Force) { throw "secrets\$(Split-Path -Leaf $Path) уже есть и отличается от значения шлюза — замена только с -Force" }
+        if (-not $Force) { throw "secrets\$(Split-Path -Leaf $Path) уже есть и отличается от нового значения — замена только с -Force" }
         [System.IO.File]::WriteAllText($Path, $Value, $enc)
         return 'replaced'
     }

@@ -125,7 +125,7 @@ D:\OptomstroyBackups\             (-BackupRoot): dumps\ (и dumps\secrets\ — �
 | `smspro_login`, `smspro_password` | SMSPro | рабочий контур; на тестовом стенде (`-Stand`) — только когда заказчик сам решит включить настоящие SMS (Q-385), раздел 7.1 |
 | `onec_hs_user`, `onec_hs_token` | пользователь `pos_hs` HTTP-сервиса 1С и ключ `X-POS-Client-Key` | всегда (без них API не запускается) |
 | `onec_hs_password` | пароль `pos_hs` | если задан в 1С |
-| `onec_user`, `onec_password` | OData 1С только чтение (`pos_integration`) — полная загрузка, срезы цен и остатков; на стенде с `-StandOnecOsApi` — пользователь ОС_API шлюза (Basic) | кладутся файлом, если используются; на стенде — `import-onec-credentials.ps1` (раздел 7.1) |
+| `onec_user`, `onec_password` | OData 1С только чтение (`pos_integration`) — полная загрузка, срезы цен и остатков; на стенде с `-StandOnecOsApi` — пользователь ОС_API шлюза или отдельный пользователь 1С для POS (Basic) | кладутся файлом, если используются; на стенде — `import-onec-credentials.ps1` (или `-OwnUser`, раздел 7.1) |
 | `onec_ca.pem` | корневой сертификат веб-сервера 1С (если сертификат не публичный) | кладётся файлом |
 | `healthchecks_url` | ping-URL внешнего мониторинга | кладётся файлом, если есть |
 
@@ -268,6 +268,43 @@ OptomstroyWorker — чтение), значения не выводит; чуж
 `docs/customer/WINDOWS_SERVER_INSTALL.md`, раздел 8а.1. Откат (`rollback.ps1`) на версию без `os_api` при
 `ONEC_MODE=os_api` в `api.env`/`worker.env` отклоняется до остановки служб: сначала `-StandOnecOsApi fixtures` (или
 `ONEC_MODE=fixtures` вручную), затем откат (known_issues P4-KI-26).
+
+**Отдельный пользователь 1С для POS** (вместо пользователя шлюза; только стенд на ОС_API). `import-onec-credentials.ps1
+-OwnUser` [Администратор]: имя пользователя 1С вводится в консоли (`Read-Host`), пароль — дважды, ввод скрыт
+(`Read-Host -AsSecureString`); переменные `ONEC_API_*` шлюза не читаются. Пишутся те же `secrets\onec_user` и
+`secrets\onec_password` с теми же правами (без наследования: Administrators/SYSTEM — полный доступ, OptomstroyApi и
+OptomstroyWorker — чтение); значения не выводятся ни на экран, ни в журнал. Прежние файлы (пользователь шлюза) заменяются
+только с `-Force`; пароли не совпали — ничего не записано; имя совпало с `ONEC_API_USER` шлюза — предупреждение. SMSPro
+шлюза переносится как без `-OwnUser` (`-SmsPro` — обязательно). Затем — перезапуск служб `OptomstroyApi` и
+`OptomstroyWorker` (или повторный `install.ps1` с теми же параметрами) и проверка `check-onec-osapi.ps1` ниже.
+
+*Права пользователя 1С.* Источник — `ext\INSTALL.md` расширения ОС_API 0.2.64, раздел 5 «Служебный пользователь»: там
+сказано только, что для теста допустима роль «Полные права», а для рабочей базы заказчик сделает отдельную роль только
+с нужными правами; перечня прав в INSTALL.md 0.2.64 нет. Что именно POS вызывает в ОС_API (по этому списку 1С-специалист
+заказчика составляет роль): чтение — `GET /ping`, `/items`, `/characteristics`, `/units`, `/barcodes`, `/warehouses`,
+`/price-types`, `/prices`, `/stock`, `/item-files`, `/files/…` (фото), `/orders`, `/orders/<id>`, `/customers?phone=`,
+`/customers/<id>/balance`, `/customers/<id>/bonus`, `/employees`; запись — только `POST /orders` черновиком
+(`post:false`, `reserve:false`, без проведения и резерва) и только на «живом» стенде (`ONEC_OSAPI_WRITE_ORDERS=true`).
+Других записей в 1С POS не делает. Роль 1С под этот список нами не проверялась (своей роли расширение 0.2.64 не
+содержит) — до решения заказчика на тестовой базе остаётся вариант INSTALL.md («Полные права»).
+
+**Проверка ОС_API для приёмки стенда** — `check-onec-osapi.ps1` [Администратор: читает `secrets\onec_*`], по образцу
+`ext\tools\check-api.ps1` заказчика, но **только GET** (проверочных POST образца — пробный заказ, регистрация,
+отгрузка — нет). Адрес — `-BaseUrl http://localhost/uk_main_fr` или `onecOsApiBaseUrl` из `install.json` (путь
+`hs/os/api/v1` добавляется сам; `http://` — только этот сервер); вход — Basic из `secrets\onec_user`/`onec_password`
+(значения не выводятся; перенаправления не выполняются). Методы: `/ping`, `/items`, `/characteristics`, `/units`,
+`/barcodes`, `/warehouses`, `/price-types`, `/prices?priceType=` (`-PriceTypeId`, иначе первый из
+`ONEC_OSAPI_PRICE_TYPES` или `/price-types`), `/stock`, `/item-files`, `/orders?limit=1`, `/employees`; с
+`-TestPhone 996XXXXXXXXX` — ещё `/customers?phone=` и для единственного найденного клиента `/balance` и `/bonus`. По
+каждому — HTTP-код, время, число записей; имена, телефоны и суммы не печатаются. Версия расширения (`/ping` →
+`extensionVersion`) сравнивается с `ONEC_OSAPI_MIN_VERSION` (ниже — ошибка; POS в этом случае приостанавливает обмен) и
+`ONEC_OSAPI_TESTED_VERSION` (выше — предупреждение) из `config\worker.env`/`api.env`, по умолчанию 0.2.9 и 0.2.64
+(`-MinVersion`/`-TestedVersion`). Код 0 — всё прочитано; 1 — есть ошибка. Журнал — `logs\check-onec-osapi-*.log`.
+
+```powershell
+D:\Optomstroy\current\scripts\import-onec-credentials.ps1 -OwnUser -Force   # отдельный пользователь 1С вместо шлюза
+D:\Optomstroy\current\scripts\check-onec-osapi.ps1 -TestPhone 996XXXXXXXXX
+```
 
 **Настоящая SMS на стенде вручную** (ADR-124 п. 5; путь без шлюза — если логин SMSPro у заказчика не в переменных
 среды шлюза). Для стенда на ОС_API рядом со шлюзом то же самое делает «живой» стенд ниже (`-StandLive`; ADR-124,

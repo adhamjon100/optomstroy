@@ -18,6 +18,9 @@
      7c. «Живой» стенд (-StandLive): значения api.env/worker.env, обновление их не откатывает, -StandLive:$false; отказы
          (без -Stand, без ОС_API, с -TestPhones, без secrets\smspro_*); импорт SMSPRO_* шлюза (-DevTest, значения не на
          экране и не в журнале); -ResetStandData — только -Stand и с -ConfirmResetDb, порядок копия → удаление → база.
+     7d. Отдельный пользователь 1С (import-onec-credentials.ps1 -OwnUser: ввод в консоли — подмена Read-Host; значения
+         не на экране и не в журнале; несовпадение пароля, -Force); check-onec-osapi.ps1 на фейковом HTTP-сервере ОС_API
+         (TcpListener 127.0.0.1): только GET, Basic из secrets, число записей, версия расширения, без персональных данных.
   8. Статические проверки прав: data\audit-anchors пишет только OptomstroyWorker; sc sdset posdeploy — только Api и
      Worker; update.ps1 возвращает базу из копии, если migrate запускался; uninstall.ps1 не удаляет программу после ошибок.
   Временные данные — .tmp\wn-scripts (удаляются).
@@ -541,6 +544,172 @@ try {
         $s6 = & $runImp2 @('-SourceRegistryPath', "$regBase2\A", '-SmsPro')
         Report ($s6.Code -ne 0 -and $s6.Out.Contains('SMSPRO_SENDER шлюза: имя отправителя без пробелов')) '-SmsPro: недопустимое имя отправителя — отказ'
     } finally { Remove-Item -LiteralPath $regBase2 -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath 'HKCU:\Software\OptomstroyTests' -Force -ErrorAction SilentlyContinue }
+
+    Write-Host '== 7d. Отдельный пользователь 1С (import-onec-credentials.ps1 -OwnUser) и проверка ОС_API (check-onec-osapi.ps1)'
+    # -OwnUser: Read-Host подменяется глобальной функцией (очередь ответов), как sc.exe в разделе 9; ввод с клавиатуры не нужен.
+    $ownUser = 'pos_' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $ownPass = 'O' + [Guid]::NewGuid().ToString('N')   # check-secrets: allow — случайное тестовое значение
+    $own = Join-Path $tmp 'own'
+    New-Item -ItemType Directory -Force -Path (Join-Path $own 'secrets'), (Join-Path $own 'config') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $own 'config\install.json'), '{ "contour": "test", "stand": true }')
+    $runOwn = {
+        param([string[]]$Answers, [string]$Extra = '')
+        $q = ($Answers | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }) -join ','
+        $cmd = "function global:Read-Host { param([string]`$Prompt, [switch]`$AsSecureString) `$v = [string]`$global:rhq[0]; `$global:rhq = @(`$global:rhq | Select-Object -Skip 1); if (`$AsSecureString) { if (`$v) { ConvertTo-SecureString `$v -AsPlainText -Force } else { New-Object System.Security.SecureString } } else { `$v } }; " +
+            "`$global:rhq = @($q); & '$(Join-Path $win 'scripts\import-onec-credentials.ps1')' -InstallRoot '$own' -DevTest -OwnUser $Extra; exit `$LASTEXITCODE"
+        $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        $oldEnc = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        try {
+            $o = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $cmd 2>&1 | ForEach-Object { "$_" })
+            return @{ Code = $LASTEXITCODE; Out = ($o -join "`n") }
+        } finally { $ErrorActionPreference = $old; [Console]::OutputEncoding = $oldEnc }
+    }
+    $ou = Join-Path $own 'secrets\onec_user'; $op = Join-Path $own 'secrets\onec_password'
+    $o1 = & $runOwn @($ownUser, $ownPass, $ownPass)
+    Report ($o1.Code -eq 0 -and (Test-Path $ou) -and [IO.File]::ReadAllText($ou) -ceq $ownUser -and [IO.File]::ReadAllText($op) -ceq $ownPass) "-OwnUser: введённые имя и пароль записаны в secrets\onec_user и onec_password (код $($o1.Code))$(if ($o1.Code -ne 0) { ': ' + $o1.Out })"
+    $ownLogs = (@(Get-ChildItem -LiteralPath (Join-Path $own 'logs') -Filter 'import-onec-credentials-*.log') | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`n"
+    Report (-not $o1.Out.Contains($ownPass) -and -not $o1.Out.Contains($ownUser) -and -not $ownLogs.Contains($ownPass) -and -not $ownLogs.Contains($ownUser) -and $ownLogs.Contains('-OwnUser')) '-OwnUser: значения не попали ни на экран, ни в журнал'
+    $o2 = & $runOwn @($ownUser, ($ownPass + 'x'), ($ownPass + 'y'))
+    Report ($o2.Code -ne 0 -and $o2.Out.Contains('пароли не совпадают') -and [IO.File]::ReadAllText($op) -ceq $ownPass -and -not $o2.Out.Contains($ownPass)) '-OwnUser: повторный ввод пароля не совпал — отказ, файлы не тронуты'
+    $o3 = & $runOwn @($ownUser, '', '')
+    Report ($o3.Code -ne 0 -and $o3.Out.Contains('пустой пароль')) '-OwnUser: пустой пароль — отказ'
+    $o4 = & $runOwn @($ownUser, ($ownPass + 'x'), ($ownPass + 'x'))
+    Report ($o4.Code -ne 0 -and $o4.Out.Contains('замена только с -Force') -and [IO.File]::ReadAllText($op) -ceq $ownPass) '-OwnUser: другой пароль без -Force — отказ, файл не заменён'
+    $o5 = & $runOwn @($ownUser, ($ownPass + 'x'), ($ownPass + 'x')) '-Force'
+    Report ($o5.Code -eq 0 -and [IO.File]::ReadAllText($op) -ceq ($ownPass + 'x')) '-OwnUser -Force — пароль заменён'
+    $o6 = & $runOwn @($ownUser, $ownPass, $ownPass) '-Source HKLM'
+    Report ($o6.Code -ne 0 -and $o6.Out.Contains('-Source')) '-OwnUser вместе с -Source — отказ'
+    $regBase3 = 'HKCU:\Software\OptomstroyTests\' + [Guid]::NewGuid().ToString('N')
+    try {
+        New-Item -Path $regBase3 -Force | Out-Null
+        New-ItemProperty -Path $regBase3 -Name 'ONEC_API_USER' -Value $ownUser -Force | Out-Null
+        New-ItemProperty -Path $regBase3 -Name 'ONEC_API_PASSWORD' -Value ('G' + [Guid]::NewGuid().ToString('N')) -Force | Out-Null
+        $o7 = & $runOwn @($ownUser, ($ownPass + 'x'), ($ownPass + 'x')) "-SourceRegistryPath '$regBase3'"
+        Report ($o7.Code -eq 0 -and $o7.Out.Contains('то же имя, что ONEC_API_USER шлюза') -and -not $o7.Out.Contains($ownUser)) '-OwnUser: имя как у пользователя шлюза — предупреждение без значения'
+    } finally { Remove-Item -LiteralPath $regBase3 -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath 'HKCU:\Software\OptomstroyTests' -Force -ErrorAction SilentlyContinue }
+    $impOwn = [IO.File]::ReadAllText((Join-Path $win 'scripts\import-onec-credentials.ps1'))
+    Report ($impOwn -match "Read-Host 'Пароль пользователя 1С \(ввод скрыт\)' -AsSecureString" -and $impOwn -match 'ZeroFreeBSTR') '-OwnUser: пароль — Read-Host -AsSecureString, BSTR обнуляется'
+
+    # check-onec-osapi.ps1: фейковый HTTP-сервер ОС_API на 127.0.0.1 (TcpListener в отдельном потоке), запись запросов.
+    $chk = Join-Path $win 'scripts\check-onec-osapi.ps1'
+    $ptId = '11111111-1111-1111-1111-111111111111'; $cuId = '22222222-2222-2222-2222-222222222222'; $phone = '996555000111'
+    $routes = [hashtable]::Synchronized(@{
+        '/ping' = '{"status":"ok","api":"v1","extensionVersion":"0.2.64","configurationVersion":"3.0.2.190"}'
+        '/items' = '{"items":[{"id":"a"},{"id":"b"},{"id":"c"}]}'
+        '/characteristics' = '{"items":[{"id":"a"}]}'
+        '/units' = '{"items":[{"id":"a"},{"id":"b"}]}'
+        '/barcodes' = '{"items":[{"barcode":"1"}]}'
+        '/warehouses' = '{"items":[{"id":"w"}]}'
+        '/price-types' = '{"items":[{"id":"' + $ptId + '","name":"Розничная"}]}'
+        ('/prices?priceType=' + $ptId) = '{"items":[{"itemId":"a","price":1}]}'
+        '/stock' = '{"items":[{"itemId":"a","quantity":1,"reserved":0,"free":1}]}'
+        '/item-files' = '{"items":[]}'
+        '/orders?limit=1' = '{"items":[{"id":"o"}]}'
+        '/employees' = '{"items":[{"id":"e","name":"Секретное Имя"}]}'
+        ('/customers?phone=' + $phone) = '{"items":[{"id":"' + $cuId + '","name":"Клиент Тайный"}]}'
+        ('/customers/' + $cuId + '/balance') = '{"balance":123.45,"debt":123.45,"advance":0,"contracts":[{}],"orders":[]}'
+        ('/customers/' + $cuId + '/bonus') = '{"customerId":"' + $cuId + '","balance":9876.5,"cards":[{}]}'
+    })
+    $hits = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    $srvState = [hashtable]::Synchronized(@{ Stop = $false })
+    $lsn = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+    $lsn.Start()
+    $srvPort = ([System.Net.IPEndPoint]$lsn.LocalEndpoint).Port
+    $ps = [PowerShell]::Create()
+    [void]$ps.AddScript({
+        param($Listener, $Routes, $Hits, $State)
+        $prefix = '/uk_main_fr/hs/os/api/v1'
+        while (-not $State.Stop) {
+            if (-not $Listener.Pending()) { Start-Sleep -Milliseconds 20; continue }
+            $c = $Listener.AcceptTcpClient()
+            try {
+                $ns = $c.GetStream()
+                $sr = New-Object System.IO.StreamReader($ns, [System.Text.Encoding]::ASCII, $false, 1024, $true)
+                $first = $sr.ReadLine(); $auth = ''
+                while ($true) { $h = $sr.ReadLine(); if (-not $h) { break }; if ($h -match '^Authorization:\s*(.*)$') { $auth = $Matches[1] } }
+                $parts = ([string]$first).Split(' ')
+                [void]$Hits.Add(('{0} {1}|{2}' -f $parts[0], $parts[1], $auth))
+                $rel = $(if ($parts[1].StartsWith($prefix)) { $parts[1].Substring($prefix.Length) } else { $parts[1] })
+                $body = $Routes[$rel]; $code = 200
+                if ($parts[0] -ne 'GET') { $code = 405; $body = '{"error":{"code":"method","message":"only GET in test"}}' }
+                elseif ($null -eq $body) { $code = 404; $body = '{"error":{"code":"not_found","message":"Метод не найден"}}' }
+                $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+                $hdr = [System.Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $code X`r`nContent-Type: application/json; charset=utf-8`r`nContent-Length: $($bytes.Length)`r`nConnection: close`r`n`r`n")
+                $ns.Write($hdr, 0, $hdr.Length); $ns.Write($bytes, 0, $bytes.Length); $ns.Flush()
+            } catch { } finally { $c.Close() }
+        }
+    }).AddArgument($lsn).AddArgument($routes).AddArgument($hits).AddArgument($srvState)
+    $srvAsync = $ps.BeginInvoke()
+    try {
+        $chkRoot = Join-Path $tmp 'chk'
+        New-Item -ItemType Directory -Force -Path (Join-Path $chkRoot 'secrets'), (Join-Path $chkRoot 'config'), (Join-Path $chkRoot 'logs') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $chkRoot 'config\install.json'), ('{ "contour": "test", "stand": true, "onecOsApiBaseUrl": "http://127.0.0.1:' + $srvPort + '/uk_main_fr" }'))
+        $runChk = {
+            param([string[]]$Extra)
+            $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            $oldEnc = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+            try {
+                $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $chk, '-InstallRoot', $chkRoot) + $Extra
+                $o = @(& powershell.exe @a 2>&1 | ForEach-Object { "$_" })
+                return @{ Code = $LASTEXITCODE; Out = ($o -join "`n") }
+            } finally { $ErrorActionPreference = $old; [Console]::OutputEncoding = $oldEnc }
+        }
+        $c0 = & $runChk @()
+        Report ($c0.Code -ne 0 -and $c0.Out.Contains('нет secrets\onec_user') -and $hits.Count -eq 0) 'check-onec-osapi.ps1: без secrets\onec_* — отказ до запросов'
+        $enc8 = New-Object System.Text.UTF8Encoding($false)
+        [IO.File]::WriteAllText((Join-Path $chkRoot 'secrets\onec_user'), $ownUser, $enc8)
+        [IO.File]::WriteAllText((Join-Path $chkRoot 'secrets\onec_password'), $ownPass, $enc8)
+        $c1 = & $runChk @('-TestPhone', $phone)
+        Report ($c1.Code -eq 0 -and $c1.Out.Contains('ИТОГ: ОС_API отвечает')) "check-onec-osapi.ps1: все методы ответили — код 0$(if ($c1.Code -ne 0) { ': ' + $c1.Out })"
+        Report ($c1.Out.Contains('версия расширения ОС_API 0.2.64 (минимальная 0.2.9, проверенная 0.2.64) — подходит')) 'версия расширения из /ping сравнивается с минимальной и проверенной'
+        Report ($c1.Out -match '/items\s+HTTP 200 .*записей: 3' -and $c1.Out -match '/employees\s+HTTP 200 .*записей: 1') 'по каждому методу — HTTP-код и число записей'
+        $want = @('/ping', '/items', '/characteristics', '/units', '/barcodes', '/warehouses', '/price-types', "/prices?priceType=$ptId", '/stock', '/item-files', '/orders?limit=1', '/employees', "/customers?phone=$phone", "/customers/$cuId/balance", "/customers/$cuId/bonus")
+        $got = @($hits | ForEach-Object { ($_.Split('|')[0]) -replace '^GET /uk_main_fr/hs/os/api/v1', '' })
+        $miss = @($want | Where-Object { $got -notcontains $_ })
+        Report ($miss.Count -eq 0 -and $got.Count -eq $want.Count) "запрошены ровно нужные методы$(if ($miss.Count -or $got.Count -ne $want.Count) { ': нет ' + ($miss -join ', ') + '; получено ' + ($got -join ', ') })"
+        $basic = 'Basic ' + [Convert]::ToBase64String($enc8.GetBytes($ownUser + ':' + $ownPass))
+        Report (@($hits | Where-Object { -not $_.StartsWith('GET ') }).Count -eq 0 -and @($hits | Where-Object { $_.Split('|')[1] -ne $basic }).Count -eq 0) 'только GET, вход Basic из secrets\onec_user / onec_password'
+        $chkLogs = (@(Get-ChildItem -LiteralPath (Join-Path $chkRoot 'logs') -Filter 'check-onec-osapi-*.log') | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`n"
+        $leak = @($ownUser, $ownPass, $basic.Substring(6), $phone, 'Секретное', 'Тайный', '123.45', '9876.5') | Where-Object { $c1.Out.Contains($_) -or $chkLogs.Contains($_) }
+        Report (@($leak).Count -eq 0 -and $chkLogs.Length -gt 0) "логин, пароль, телефон, имена и суммы не на экране и не в журнале$(if (@($leak).Count) { ': найдено ' + @($leak).Count })"
+        $hits.Clear()
+        $c2 = & $runChk @()
+        Report ($c2.Code -eq 0 -and $c2.Out.Contains('пропущено — укажите -TestPhone') -and @($hits | Where-Object { $_ -like '*/customers*' }).Count -eq 0) 'без -TestPhone: клиент, долг и бонусы пропускаются (предупреждение)'
+        $routes['/ping'] = '{"status":"ok","extensionVersion":"0.2.5"}'
+        $c3 = & $runChk @('-TestPhone', $phone)
+        Report ($c3.Code -ne 0 -and $c3.Out.Contains('ниже минимальной 0.2.9')) 'версия расширения ниже минимальной — код 1'
+        $routes['/ping'] = '{"status":"ok","extensionVersion":"0.3.1"}'
+        $c4 = & $runChk @('-TestPhone', $phone)
+        Report ($c4.Code -eq 0 -and $c4.Out.Contains('выше проверенной 0.2.64')) 'версия выше проверенной — предупреждение, код 0'
+        [IO.File]::WriteAllText((Join-Path $chkRoot 'config\worker.env'), "ONEC_OSAPI_MIN_VERSION=0.3.2`n")
+        $c5 = & $runChk @()
+        Report ($c5.Code -ne 0 -and $c5.Out.Contains('ниже минимальной 0.3.2')) 'минимальная версия — из ONEC_OSAPI_MIN_VERSION в config\worker.env'
+        # Недостающие части версии — нули, как в pos-api (compareOsApiVersions): 0.3 = 0.3.0 в обе стороны.
+        $routes['/ping'] = '{"status":"ok","extensionVersion":"0.3"}'
+        [IO.File]::WriteAllText((Join-Path $chkRoot 'config\worker.env'), "ONEC_OSAPI_MIN_VERSION=0.3.0`nONEC_OSAPI_TESTED_VERSION=0.3.0`n")
+        $c5a = & $runChk @()
+        Report ($c5a.Code -eq 0 -and $c5a.Out.Contains('версия расширения ОС_API 0.3 (минимальная 0.3.0, проверенная 0.3.0) — подходит')) "версия 0.3 при минимальной 0.3.0 — подходит (как в pos-api)$(if ($c5a.Code -ne 0) { ': ' + $c5a.Out })"
+        $routes['/ping'] = '{"status":"ok","extensionVersion":"0.3.0"}'
+        [IO.File]::WriteAllText((Join-Path $chkRoot 'config\worker.env'), "ONEC_OSAPI_MIN_VERSION=0.3`nONEC_OSAPI_TESTED_VERSION=0.3`n")
+        $c5b = & $runChk @()
+        Report ($c5b.Code -eq 0 -and -not $c5b.Out.Contains('выше проверенной') -and $c5b.Out.Contains('— подходит')) 'версия 0.3.0 при проверенной 0.3 — без ложного «выше проверенной»'
+        $routes['/ping'] = '{"status":"ok","extensionVersion":"0.3.1"}'
+        Remove-Item -LiteralPath (Join-Path $chkRoot 'config\worker.env') -Force
+        $routes.Remove('/employees')
+        $c6 = & $runChk @('-TestPhone', $phone)
+        Report ($c6.Code -ne 0 -and $c6.Out -match '/employees\s+HTTP 404') 'метод отвечает 404 — код 1, в выводе метод и код'
+        $c7 = & $runChk @('-BaseUrl', 'http://10.0.0.5/uk_main_fr')
+        Report ($c7.Code -ne 0 -and $c7.Out.Contains('http:// — только для публикации на этом же сервере')) '-BaseUrl http:// на другой сервер — отказ (пароль Basic без TLS не уходит)'
+    } finally {
+        $srvState.Stop = $true
+        try { [void]$ps.EndInvoke($srvAsync) } catch { }
+        $ps.Dispose(); $lsn.Stop()
+    }
+    # Статически: в коде скрипта (без справки и комментариев) нет методов записи и вывода логина/пароля.
+    $chkText = [IO.File]::ReadAllText($chk)
+    $chkCode = (($chkText -replace '(?s)<#.*?#>', '') -split "`n" | ForEach-Object { $_ -replace '(^|\s)#.*$', '' }) -join "`n"
+    Report (-not ($chkCode -cmatch '\b(POST|PUT|DELETE|PATCH)\b') -and -not ($chkCode -match '(?i)Invoke-(WebRequest|RestMethod)|WebClient|UploadString') -and @([regex]::Matches($chkCode, '\.Method\s*=')).Count -eq 1 -and $chkCode.Contains("`$req.Method = 'GET'")) 'check-onec-osapi.ps1: только GET (нет POST/PUT/DELETE/PATCH, метод задан один раз)'
+    Report (-not ($chkCode -match 'Write-\w+[^\r\n]*\$(u|p|script:auth)\b')) 'check-onec-osapi.ps1: логин, пароль и заголовок Authorization не выводятся'
 
     Write-Host '== 8. Статические проверки прав и отката'
     $inst = [IO.File]::ReadAllText((Join-Path $win 'scripts\install.ps1'))
