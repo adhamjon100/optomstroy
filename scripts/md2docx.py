@@ -32,6 +32,10 @@
       [--date ГГГГ-ММ-ДД]
   python -I -X utf8 scripts/md2docx.py --verify <in.md> <out.docx> [--title-page] [--title-note "<строка>"]
 
+Выпуск 2026-12-08 — «Да, делай 1–8»: сравнение с программой заказчика (с --date 2026-12-08):
+  docs/customer/STATUS_GOTOVNOSTI.md    -> docs/customer/Optomstroy_Status_gotovnosti.docx
+      "Оптомстрой POS · что готово и что дальше · 08.12.2026"
+
 Выпуск 2026-11-25 — стенд как продукт, без демо (с --date 2026-11-25):
   docs/customer/STATUS_GOTOVNOSTI.md    -> docs/customer/Optomstroy_Status_gotovnosti.docx
       "Оптомстрой POS · что готово и что дальше · 25.11.2026"
