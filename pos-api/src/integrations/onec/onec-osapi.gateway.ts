@@ -20,7 +20,10 @@ import type {
   OnecResult,
 } from './onec-gateway.js';
 import {
+  OSAPI_ORDERS_LIST_MAX,
   type OnecOsApiClient,
+  type OsApiCustomerBonus,
+  type OsApiEmployee,
   type OsApiOrder,
   type OsApiOrderCreateBody,
   type OsApiOrderLine,
@@ -74,6 +77,53 @@ export interface OnecOsApiGatewayOptions {
   readonly defaultCustomer?: string | null;
   /** `ONEC_OSAPI_WAREHOUSES`: единственный склад списка — склад заказа, если у склада POS нет ссылки 1С. */
   readonly warehouses?: readonly string[];
+  /** `ONEC_OSAPI_MIN_VERSION`: версия расширения ниже — проверка совместимости не проходит (`paused_api`). */
+  readonly minVersion?: string;
+  /** `ONEC_OSAPI_TESTED_VERSION`: версия расширения выше — предупреждение, работа продолжается. */
+  readonly testedVersion?: string;
+  /** `ONEC_OSAPI_RECEIVABLES`: `true` — `getCustomerReceivables` читает `GET /customers/{id}/balance`; иначе 501. */
+  readonly receivables?: boolean;
+  /** Журнал предупреждений (версия выше проверенной). */
+  readonly log?: { warn(obj: object, msg: string): void };
+}
+
+/** Минимальная версия расширения ОС_API по умолчанию (`ONEC_OSAPI_MIN_VERSION`). */
+export const OSAPI_DEFAULT_MIN_VERSION = '0.2.9';
+/** Проверенная версия расширения ОС_API по умолчанию (`ONEC_OSAPI_TESTED_VERSION`). */
+export const OSAPI_DEFAULT_TESTED_VERSION = '0.2.64';
+
+/** Состояние версии расширения относительно минимальной и проверенной. */
+export type OsApiVersionStatus = 'ok' | 'below_min' | 'above_tested' | 'unknown';
+
+/** Номер версии `0.2.64` → числа; не номер версии → `null`. */
+function versionParts(v: string): number[] | null {
+  const s = v.trim();
+  return /^\d{1,5}(\.\d{1,5}){0,3}$/.test(s) ? s.split('.').map(Number) : null;
+}
+
+/** Сравнение номеров версий по числам (`0.2.9` < `0.2.10`); недостающие части — 0. Не номер версии — `null`. */
+export function compareOsApiVersions(a: string, b: string): number | null {
+  const x = versionParts(a);
+  const y = versionParts(b);
+  if (!x || !y) return null;
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] ?? 0) - (y[i] ?? 0);
+    if (d !== 0) return d < 0 ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * Версия расширения против минимальной и проверенной: ниже минимальной — `below_min`; версии нет или не номер —
+ * `unknown` (ОС_API всех версий отдаёт `extensionVersion` в `/ping`, поэтому это считается несовместимостью);
+ * выше проверенной — `above_tested`; иначе `ok`.
+ */
+export function osApiVersionStatus(version: string, min: string, tested: string): OsApiVersionStatus {
+  const toMin = compareOsApiVersions(version, min);
+  if (toMin === null) return 'unknown';
+  if (toMin < 0) return 'below_min';
+  const toTested = compareOsApiVersions(version, tested);
+  return toTested !== null && toTested > 0 ? 'above_tested' : 'ok';
 }
 
 /** Сколько держать карту «файл → вид (item|characteristic)» из `/item-files`, прежде чем перечитать при промахе. */
@@ -114,6 +164,7 @@ export function osApiVersion(api: unknown): string {
  */
 export class OnecOsApiGateway implements OnecGateway {
   readonly mode = 'os_api' as const;
+  private warnedVersion: string | undefined;
   private fileKinds: { at: number; map: Map<string, 'item' | 'characteristic'> } | undefined;
   private readonly shared = new Map<
     'characteristic' | 'unit',
@@ -126,13 +177,30 @@ export class OnecOsApiGateway implements OnecGateway {
     private readonly options: OnecOsApiGatewayOptions = {},
   ) {}
 
+  /**
+   * `GET /ping` + проверка версии расширения. `extensionCompatible=false` (версия ниже `minVersion` или не
+   * названа) — проверка совместимости (`OnecApiCompatibility.check`) приостанавливает обмен (`paused_api`); выше
+   * `testedVersion` — предупреждение в журнал (один раз на версию) и `osApiVersionStatus=above_tested`.
+   */
   async getHealth(opts?: OnecCallOptions): Promise<OnecResult<OnecHealth>> {
     const p = await this.client.ping(opts);
+    const extensionVersion = typeof p.extensionVersion === 'string' ? p.extensionVersion.trim() : '';
+    const minVersion = this.options.minVersion ?? OSAPI_DEFAULT_MIN_VERSION;
+    const testedVersion = this.options.testedVersion ?? OSAPI_DEFAULT_TESTED_VERSION;
+    const versionStatus = osApiVersionStatus(extensionVersion, minVersion, testedVersion);
+    if (versionStatus === 'above_tested' && this.warnedVersion !== extensionVersion) {
+      this.warnedVersion = extensionVersion;
+      this.options.log?.warn(
+        { extensionVersion, testedVersion },
+        'onec.osapi.version_untested: версия расширения ОС_API новее проверенной — работа продолжается, ' +
+          'проверьте обмен и после проверки обновите ONEC_OSAPI_TESTED_VERSION',
+      );
+    }
     return {
       status: 200,
       body: {
         apiVersion: osApiVersion(p.api),
-        extensionVersion: typeof p.extensionVersion === 'string' ? p.extensionVersion : '',
+        extensionVersion,
         platform: '',
         configuration: typeof p.configuration === 'string' ? p.configuration : '',
         configurationVersion: typeof p.configurationVersion === 'string' ? p.configurationVersion : '',
@@ -142,6 +210,10 @@ export class OnecOsApiGateway implements OnecGateway {
         lastAckMessageNumber: 0,
         status: typeof p.status === 'string' ? p.status : 'ok',
         osApi: typeof p.api === 'string' ? p.api : null,
+        extensionCompatible: versionStatus === 'ok' || versionStatus === 'above_tested',
+        extensionMinVersion: minVersion,
+        extensionTestedVersion: testedVersion,
+        osApiVersionStatus: versionStatus,
       },
     };
   }
@@ -253,6 +325,31 @@ export class OnecOsApiGateway implements OnecGateway {
       }
     }
     return { status: 200, body: { items, notFound } };
+  }
+
+  /**
+   * Изменённые заказы для опроса статусов (`ONEC_OSAPI_ORDERS_CHANGED_SINCE`, только чтение): `GET /ping` — время 1С
+   * (`serverTime`, курсор следующего опроса, берётся ДО чтения списка), затем при известном `since` — один запрос
+   * `GET /orders?changedSince=<since − OSAPI_ORDERS_OVERLAP_MS>&limit=500` (Module.bsl 0.2.64 `СписокЗаказов`).
+   * `refs` — ссылки изменённых заказов; `null` — проверить все: курсора нет, время 1С не прочитано или список упёрся
+   * в `limit` (часть изменённых могла не попасть). Сбой — ошибка (опрос не выполняется, курсор не сдвигается).
+   */
+  async orderChanges(
+    since: string | null,
+    opts?: OnecCallOptions,
+  ): Promise<{ readonly cursor: string | null; readonly refs: ReadonlySet<string> | null }> {
+    const p = await this.client.ping(opts);
+    const cursor = osApiLocalDateTime(p.serverTime);
+    const from = since ? osApiLocalShift(since, -OSAPI_ORDERS_OVERLAP_MS) : null;
+    if (!cursor || !from) return { cursor, refs: null };
+    const list = await this.client.changedOrders(from, OSAPI_ORDERS_LIST_MAX, opts);
+    if (list.items.length >= OSAPI_ORDERS_LIST_MAX) return { cursor, refs: null };
+    const refs = new Set<string>();
+    for (const o of list.items) {
+      const r = osApiRef(o.id);
+      if (r) refs.add(r);
+    }
+    return { cursor, refs };
   }
 
   /** Тело `POST /orders` (Module.bsl `СоздатьЗаказ`) из `OrderCreateRequest` POS. */
@@ -424,8 +521,85 @@ export class OnecOsApiGateway implements OnecGateway {
   createCustomer(_r: OnecJsonObject, _o?: OnecCallOptions): Promise<OnecResult<OnecJsonObject>> {
     return unsupported('createCustomer');
   }
-  getCustomerReceivables(_ref: string, _o?: OnecCallOptions): Promise<OnecResult<OnecJsonObject>> {
-    return unsupported('getCustomerReceivables');
+  /**
+   * Долг клиента (`ONEC_OSAPI_RECEIVABLES=true`) → `GET /customers/{ref}/balance` в форме `CustomerReceivables`
+   * порта: `balance` — сальдо 1С (> 0 — долг), `snapshotAt` — `calculatedAt` 1С (+06:00). Просрочки, сроков и
+   * документов в ОС_API нет: `overdueAmount`/`overdueDays` — `null` (снимок неполон, продажа в долг по нему не
+   * разрешается — `decideCredit` шаг 3), `documents` — пусто. Условий соглашения (отсрочка, лимит) ОС_API не отдаёт:
+   * `creditAllowed`/`creditLimit`/`creditDays` — `null`; разбор с `creditTerms: 'absent'` их не перезаписывает.
+   * `ref` — контрагент 1С (`onec_counterparty_ref`, иначе `onec_ref` клиента — как у `createOrder`).
+   */
+  async getCustomerReceivables(ref: string, opts?: OnecCallOptions): Promise<OnecResult<OnecJsonObject>> {
+    if (this.options.receivables !== true) return unsupported('getCustomerReceivables');
+    const id = osApiRef(ref);
+    if (!id) throw new OnecError('getCustomerReceivables', 0, 'POS_E_BAD_REQUEST', 'ссылка клиента 1С — не UUID');
+    const b = await this.client.customerBalance(id, opts);
+    const balance = osApiMoney(b.balance);
+    if (!/^-?\d+\.\d{2}$/.test(balance) || osApiRef(b.customerId) !== id) {
+      throw new OnecError('getCustomerReceivables', 200, 'INVALID_RESPONSE', 'ответ /balance ОС_API не по форме');
+    }
+    return {
+      status: 200,
+      body: {
+        customerRef: id,
+        snapshotAt: osApiDate(b.calculatedAt) ?? this.now().toISOString(),
+        balance,
+        overdueAmount: null,
+        overdueDays: null,
+        creditAllowed: null,
+        creditLimit: null,
+        creditDays: null,
+        documents: [],
+      },
+    };
+  }
+
+  /**
+   * Бонусные баллы клиента (`GET /customers/{ref}/bonus`, только чтение). Вне порта `OnecGateway`: места для
+   * баллов в модели и контракте POS пока нет — метод для будущей карточки клиента.
+   */
+  async getCustomerBonus(ref: string, opts?: OnecCallOptions): Promise<OsApiBonusSummary> {
+    const id = osApiRef(ref);
+    if (!id) throw new OnecError('osapi:/customers/bonus', 0, 'POS_E_BAD_REQUEST', 'ссылка клиента 1С — не UUID');
+    const b = await this.client.customerBonus(id, opts);
+    const balance = osApiMoney(b.balance);
+    if (!/^\d+\.\d{2}$/.test(balance) || osApiRef(b.customerId) !== id) {
+      throw new OnecError('osapi:/customers/bonus', 200, 'INVALID_RESPONSE', 'ответ /bonus ОС_API не по форме');
+    }
+    return {
+      customerRef: id,
+      balance,
+      cards: (Array.isArray(b.cards) ? (b.cards as NonNullable<OsApiCustomerBonus['cards']>) : []).map((c) => ({
+        cardRef: osApiRef(c.cardId),
+        cardKindRef: osApiRef(c.cardKindId),
+        code: typeof c.code === 'string' ? c.code.trim() : '',
+        balance: osApiMoney(c.balance) || '0.00',
+      })),
+    };
+  }
+  /**
+   * Сотрудники 1С для блокировки уволенных в POS (`GET /employees`, только чтение; `ONEC_OSAPI_STAFF_SYNC`). Вне порта
+   * `OnecGateway`. Строгая проверка формы: элемент без UUID `id`, `inactive` не булево или `phones` не массив —
+   * `INVALID_RESPONSE` всего ответа (по неполному списку никого не блокируют). Номера приводятся к `+996XXXXXXXXX`,
+   * прочие (не Кыргызстан, мусор) пропускаются. ФИО, должность и подразделение не возвращаются (ПДн не нужны).
+   */
+  async listEmployees(opts?: OnecCallOptions): Promise<OsApiStaffEmployee[]> {
+    const b = await this.client.employees(opts);
+    const bad = (why: string): OnecError =>
+      new OnecError('osapi:/employees', 200, 'INVALID_RESPONSE', `ответ /employees ОС_API не по форме: ${why}`);
+    return (b.items as readonly unknown[]).map((e, i) => {
+      const r = (typeof e === 'object' && e !== null ? e : {}) as Partial<OsApiEmployee>;
+      const ref = osApiRef(r.id);
+      if (!ref) throw bad(`элемент ${i + 1} без id`);
+      if (r.inactive !== undefined && typeof r.inactive !== 'boolean') throw bad(`элемент ${i + 1}: inactive`);
+      if (r.phones !== undefined && !Array.isArray(r.phones)) throw bad(`элемент ${i + 1}: phones`);
+      const phones = new Set<string>();
+      for (const p of r.phones ?? []) {
+        const n = osApiStaffPhone(p);
+        if (n) phones.add(n);
+      }
+      return { ref, inactive: r.inactive === true, phones: [...phones] };
+    });
   }
   createReturnRequest(_r: OnecJsonObject, _o?: OnecCallOptions): Promise<OnecResult<OnecJsonObject>> {
     return unsupported('createReturnRequest');
@@ -442,6 +616,37 @@ export class OnecOsApiGateway implements OnecGateway {
   listExternalIds(_q: OnecExternalIdsQuery, _o?: OnecCallOptions): Promise<OnecResult<OnecJsonObject>> {
     return unsupported('listExternalIds');
   }
+}
+
+/** Сотрудник 1С для сверки с пользователями POS (`listEmployees`): ссылка, «Недействителен», номера `+996…`. */
+export interface OsApiStaffEmployee {
+  readonly ref: string;
+  readonly inactive: boolean;
+  readonly phones: readonly string[];
+}
+
+/**
+ * Номер Кыргызстана в виде `+996XXXXXXXXX` (формат `users.phone_e164`) или `null`. Правило — как `НомерКыргызстана`
+ * Module.bsl 0.2.64 и `normalizePhone` шлюза заказчика: `0XXXXXXXXX` и 9 цифр дополняются кодом 996.
+ */
+export function osApiStaffPhone(input: unknown): string | null {
+  if (typeof input !== 'string') return null;
+  let d = input.replace(/\D/g, '');
+  if (d.length === 10 && d.startsWith('0')) d = `996${d.slice(1)}`;
+  if (d.length === 9) d = `996${d}`;
+  return /^996\d{9}$/.test(d) ? `+${d}` : null;
+}
+
+/** Остаток бонусных баллов клиента (`getCustomerBonus`); суммы — строки с двумя знаками. */
+export interface OsApiBonusSummary {
+  readonly customerRef: string;
+  readonly balance: string;
+  readonly cards: readonly {
+    readonly cardRef: string | null;
+    readonly cardKindRef: string | null;
+    readonly code: string;
+    readonly balance: string;
+  }[];
 }
 
 function sameEtag(a: string, b: string): boolean {
@@ -532,6 +737,24 @@ export function osApiLinePricing(
 }
 
 const BISHKEK_OFFSET_MS = 6 * 3_600_000;
+
+/**
+ * Перекрытие курсора `changedSince` заказов: документ, записанный транзакцией, которая началась до чтения курсора,
+ * а завершилась после, получит `ДатаИзменения` раньше курсора — такие заказы перечитываются следующим опросом.
+ */
+export const OSAPI_ORDERS_OVERLAP_MS = 10 * 60_000;
+
+/** Местное время 1С без зоны (`ГГГГ-ММ-ДДТЧЧ:ММ:СС`) ± `deltaMs`; не такая строка — `null`. */
+export function osApiLocalShift(local: string, deltaMs: number): string | null {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(local)) return null;
+  const t = Date.parse(`${local}Z`);
+  return Number.isNaN(t) ? null : new Date(t + deltaMs).toISOString().slice(0, 19);
+}
+
+/** Сейчас по местному времени Бишкека без зоны (как `ТекущаяДатаСеанса()` 1С). */
+export function osApiLocalNow(now: Date): string {
+  return new Date(now.getTime() + BISHKEK_OFFSET_MS).toISOString().slice(0, 19);
+}
 
 /**
  * Дата и время → местное время Бишкека без зоны (`XMLЗначение(Дата)` 1С): `+06:00` и без зоны — как есть; другая

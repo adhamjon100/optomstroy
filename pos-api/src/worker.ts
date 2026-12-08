@@ -1,7 +1,9 @@
 import 'reflect-metadata';
 import { type INestApplicationContext, Logger as NestLogger, type LoggerService } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import type { PgBoss } from 'pg-boss';
 import pino, { type Logger } from 'pino';
+import { OnecStaffSyncService } from './admin/users/index.js';
 import { AppModule } from './app.module.js';
 import { shutdownOnStdinEof } from './bootstrap/stdin-shutdown.js';
 import { CartJobsHandler, registerCartJobs } from './cart/cart-jobs.js';
@@ -20,6 +22,7 @@ import { SettingsReader } from './common/settings/settings-reader.js';
 import { createOrdersWorkerWiring } from './jobs/orders/orders-worker.wiring.js';
 import { createOtpDeliveryListener } from './jobs/otp/otp-delivery-listener.js';
 import { registerPaymentOnecResults } from './jobs/payments/payments-onec-results.js';
+import { createOnecStaffSyncJob, unregisterOnecStaffSync } from './jobs/staff/onec-staff-sync.job.js';
 import { createSyncWorkerWiring } from './jobs/sync/sync-worker.wiring.js';
 import { WorkerRuntime } from './jobs/worker-runtime.js';
 import { PaymentOnecDocument } from './payments/onec/payment-onec-document.js';
@@ -138,9 +141,20 @@ async function bootstrap(): Promise<void> {
     pool,
     log,
     ...(sync.gateway ? { gateway: sync.gateway } : {}),
+    // Пауза по версии расширения ОС_API закрывает и запись заказов (тот же guard, что у заданий синхронизации).
+    ...(sync.osApiWritePause ? { writePause: sync.osApiWritePause } : {}),
     cart: cartReader,
     payments: paymentsPort,
     notifications: notificationsPort,
+  });
+  // Сотрудники из 1С (ONEC_OSAPI_STAFF_SYNC, только os_api): блокировка уволенных в 1С сервисом админ-раздела.
+  const staffSync = createOnecStaffSyncJob({
+    config,
+    gateway: sync.gateway,
+    staff: nest.get(OnecStaffSyncService, { strict: false }),
+    alerts: sync.alerts,
+    pause: sync.apiPause,
+    log,
   });
   const cartLog = log.child({ component: 'cart' });
   const runtime = new WorkerRuntime({
@@ -152,6 +166,7 @@ async function bootstrap(): Promise<void> {
     },
     jobs: { ...sync.jobs, ...orders.jobs },
     onRunFinished: sync.onRunFinished,
+    apiPause: sync.apiPause,
     ...(orders.outboxDelivery ? { outboxDelivery: orders.outboxDelivery } : {}),
     outboxHooks: orders.outboxHooks,
     extraWorkers: [
@@ -165,6 +180,10 @@ async function bootstrap(): Promise<void> {
       (boss) => sms.register(boss),
       (boss) => orders.register(boss),
       (boss) => registerPaymentOnecResults(boss, paymentOnecResults),
+      // Сверка выключена — снять оставшееся расписание pg-boss и очистить очередь (флаг могли выключить).
+      staffSync
+        ? (boss: PgBoss) => staffSync.register(boss)
+        : (boss: PgBoss) => unregisterOnecStaffSync(boss, log.child({ component: 'staff.onec_sync' })),
       (boss) =>
         registerCartJobs(boss, cartJobs, {
           pollingIntervalSeconds: 2, // money-double: allow — секунды

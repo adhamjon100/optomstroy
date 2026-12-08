@@ -211,6 +211,14 @@ export class ReceivablesRepository {
     return row ? customerOf(row) : null;
   }
 
+  /** Контрагент 1С клиента (`onec_counterparty_ref`) — ссылка долга в ОС_API; нет — `null`. */
+  async counterpartyRef(customerId: string): Promise<string | null> {
+    const r = await this.ex(null).execute<{ ref: string | null } & Record<string, unknown>>(
+      sql`SELECT onec_counterparty_ref::text AS ref FROM customers WHERE id = ${customerId}::uuid`,
+    );
+    return r.rows[0]?.ref ?? null;
+  }
+
   /** Подтверждённая привязка пользователя-клиента к карточке (`customer_links.status = confirmed`, CUST-023). */
   async isConfirmedLink(userId: string, customerId: string): Promise<boolean> {
     const r = await this.db.execute<{ ok: number }>(sql`

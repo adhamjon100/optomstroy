@@ -45,6 +45,9 @@ export function createCatalogFullSource(
       priceTypes: parseUuidList(config.ONEC_OSAPI_PRICE_TYPES),
       warehouses: parseUuidList(config.ONEC_OSAPI_WAREHOUSES),
       pageSize: config.ONEC_SYNC_PAGE_SIZE,
+      // Инкремент товаров `GET /items?changedSince=` (полная выгрузка — раз в ONEC_OSAPI_FULL_RELOAD_HOURS).
+      itemsChangedSince: config.ONEC_OSAPI_ITEMS_CHANGED_SINCE === true,
+      fullReloadHours: config.ONEC_OSAPI_FULL_RELOAD_HOURS,
       ...(log ? { log } : {}),
     });
   }

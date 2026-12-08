@@ -4,7 +4,7 @@ import type { NotificationsPort, PaymentsPort } from '../../common/ports/index.j
 import { PortNotBoundError, SYSTEM_ACTOR } from '../../common/ports/index.js';
 import type { PosDatabase } from '../../db/database.js';
 import { isOnecError } from '../../integrations/onec/onec-error.js';
-import type { OnecGateway } from '../../integrations/onec/onec-gateway.js';
+import type { OnecCallOptions, OnecGateway } from '../../integrations/onec/onec-gateway.js';
 import {
   type SyncEntityHandler,
   type SyncHandlerResult,
@@ -34,6 +34,76 @@ export interface OrderStatusSyncDeps {
    * открытые заказы не опрашиваются). Не задан — без ограничения.
    */
   readonly recentDays?: number;
+  /**
+   * Лента изменённых заказов ОС_API (`ONEC_OSAPI_ORDERS_CHANGED_SINCE`): опрос читает `GET /orders/{id}` только по
+   * заказам, изменённым в 1С с прошлого опроса, по ещё не подтверждённым (`onec_sync_state <> 'linked'`) и по
+   * проведённым в 1С, но ещё не отгруженным (`FEED_ALWAYS_STATUSES`); полный обход — раз в `fullEveryMs`. Нет —
+   * опрос всех открытых заказов, как прежде.
+   */
+  readonly changeFeed?: OrderStatusChangeFeed;
+}
+
+/** Лента изменённых заказов 1С (`OnecOsApiGateway.orderChanges`). */
+export interface OrderStatusChangeFeed {
+  /**
+   * `cursor` — время 1С на момент чтения (курсор следующего опроса); `refs` — изменённые с `since` заказы 1С,
+   * `null` — проверить все (курсора нет, список неполон).
+   */
+  orderChanges(
+    since: string | null,
+    opts?: OnecCallOptions,
+  ): Promise<{ readonly cursor: string | null; readonly refs: ReadonlySet<string> | null }>;
+  /** Полный обход открытых заказов не реже раза в столько мс (`ONEC_OSAPI_FULL_RELOAD_HOURS`). */
+  readonly fullEveryMs: number;
+}
+
+/** Открытый заказ для опроса статусов. */
+export type OpenOrderRow = {
+  readonly id: string;
+  /** `orders.status` POS. */
+  readonly status: string;
+  readonly onec_sync_state: string | null;
+};
+
+/** Курсор ленты в `sync_state.last_cursor` сущности `order_status`. */
+export interface OrderStatusFeedCursor {
+  /** Время 1С (местное, без зоны) — `changedSince` следующего опроса. */
+  readonly since: string;
+  /** Когда последний раз выполнен полный обход (ISO). */
+  readonly fullAt: string;
+}
+
+/** Сколько открытых заказов просматривается в базе POS при опросе по ленте (запросов в 1С — не больше `maxOrders`). */
+const FEED_SCAN_LIMIT = 5000;
+
+/**
+ * Статусы POS, которые при опросе по ленте читаются ВСЕГДА: заказ проведён в 1С и ждёт отгрузки. Отгрузку (P7) дают
+ * отдельные документы (расходная накладная, чек ККМ в `shipments`/`receipts` `GET /orders/{id}`), а лента ОС_API
+ * отбирает заказы по `ДатаИзменения` самого заказа (Module.bsl 0.2.64 `СписокЗаказов`) — запись накладной или чека
+ * заказ не перезаписывает, и по ленте отгрузку не увидеть. Черновик (`posted=false`) без проведения не отгружается,
+ * а проведение перезаписывает заказ — его лента видит.
+ *
+ * `awaiting_payment` — тоже: неоплаченный cash/qr заказ остаётся «Ожидает оплаты» и после проведения в 1С (P8 раньше
+ * P9/P10), а чек ККМ по нему (оплата и отгрузка в кассе 1С) ленту не сдвигает. Без этого отгрузку увидел бы только
+ * полный обход (`ONEC_OSAPI_FULL_RELOAD_HOURS`), а отмена `awaiting_payment` в POS идёт сразу, без 1С.
+ */
+const FEED_ALWAYS_STATUSES: ReadonlySet<string> = new Set(['approved', 'awaiting_shipment', 'awaiting_payment']);
+
+export function parseOrderStatusFeedCursor(raw: string | null | undefined): OrderStatusFeedCursor | null {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as Record<string, unknown>;
+    const since = typeof v.osApiSince === 'string' ? v.osApiSince : '';
+    const fullAt = typeof v.fullAt === 'string' ? v.fullAt : '';
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(since) || Number.isNaN(Date.parse(fullAt))) return null;
+    return { since, fullAt };
+  } catch {
+    return null;
+  }
+}
+
+export function formatOrderStatusFeedCursor(c: OrderStatusFeedCursor): string {
+  return JSON.stringify({ osApiSince: c.since, fullAt: c.fullAt });
 }
 
 /** Документ не найден спустя это время после `sent` → `onec_sync_state=missing` (07 §8.2, 05 SYNC-045). */
@@ -56,18 +126,37 @@ export class OrderStatusSyncHandler implements SyncEntityHandler {
   }
 
   async run(ctx: SyncRunContext): Promise<SyncHandlerResult> {
-    const recentDays = this.d.recentDays ?? null;
-    const open = await this.d.db.execute<{ id: string }>(sql`
-      SELECT o.id FROM orders o
-       WHERE o.status NOT IN ('draft','submit_failed','closed','cancelled')
-         AND (${recentDays}::int IS NULL OR o.created_at > now() - make_interval(days => ${recentDays}::int))
-         AND (o.onec_ref IS NOT NULL OR EXISTS (
-               SELECT 1 FROM onec_outbox x WHERE x.aggregate_type = 'order' AND x.aggregate_id = o.id
-                  AND x.operation = 'create' AND x.status IN ('sent','confirmed')))
-       ORDER BY o.onec_last_sync_at NULLS FIRST, o.created_at
-       LIMIT ${this.d.maxOrders ?? 2000}`);
-    const ids = open.rows.map((r) => r.id);
-    const counts = { checked: 0, changed: 0, confirmed: 0, missing: 0, unknownStatus: 0, errors: 0 };
+    const maxOrders = this.d.maxOrders ?? 2000;
+    const plan = this.d.changeFeed ? await this.feedPlan(this.d.changeFeed) : null;
+    const filtered = plan !== null && plan.refs !== null;
+    const scan = filtered ? FEED_SCAN_LIMIT : maxOrders;
+    const open = await this.openOrders(scan);
+    // Проход охватил все открытые заказы, только если их меньше предела выборки.
+    let complete = open.length < scan;
+    let ids = open.map((r) => r.id);
+    let skippedUnchanged = 0;
+    if (plan?.refs) {
+      const refs = plan.refs;
+      ids = open
+        .filter(
+          (r) => r.onec_sync_state !== 'linked' || FEED_ALWAYS_STATUSES.has(r.status) || refs.has(r.id.toLowerCase()),
+        )
+        .map((r) => r.id);
+      skippedUnchanged = open.length - ids.length;
+      if (ids.length > maxOrders) {
+        ids = ids.slice(0, maxOrders);
+        complete = false;
+      }
+    }
+    const counts = {
+      checked: 0,
+      changed: 0,
+      confirmed: 0,
+      missing: 0,
+      unknownStatus: 0,
+      errors: 0,
+      ...(plan ? { feed: filtered ? 'changed' : 'full', skippedUnchanged } : {}),
+    };
     const size = Math.min(200, this.d.batchSize ?? 200);
     for (let i = 0; i < ids.length; i += size) {
       const chunk = ids.slice(i, i + size);
@@ -102,9 +191,65 @@ export class OrderStatusSyncHandler implements SyncEntityHandler {
         counts.checked++;
         if (await this.markMissing(id, ctx.runId)) counts.missing++;
       }
+      // Пакет прочитан не целиком (сбой после первого ответа) — непрочитанные проверит следующий опрос.
+      const answered = new Set<unknown>([...items.map((x) => x.externalId), ...notFound]);
+      if (chunk.some((id) => !answered.has(id))) complete = false;
       await ctx.touch(counts);
     }
+    // Курсор ленты сдвигается только после прохода целиком и без ошибок применения: иначе изменения, прочитанные не
+    // до конца, потерялись бы до следующего полного обхода.
+    if (plan?.next && complete && counts.errors === 0) await this.saveCursor(ctx.runId, plan.next);
     return { implemented: true, status: counts.errors > 0 ? 'partial' : 'success', counts };
+  }
+
+  /**
+   * План опроса по ленте: курсор из `sync_state.last_cursor`; полный обход, если курсора нет или прошлый полный
+   * обход старше `fullEveryMs`; иначе — изменённые с курсора. Сбой 1С — `ONEC_UNAVAILABLE` (заказы не трогаются).
+   */
+  private async feedPlan(
+    feed: OrderStatusChangeFeed,
+  ): Promise<{ readonly refs: ReadonlySet<string> | null; readonly next: OrderStatusFeedCursor | null }> {
+    const prev = parseOrderStatusFeedCursor(await this.loadCursor());
+    const nowMs = Date.now();
+    const fullDue = prev === null || nowMs - Date.parse(prev.fullAt) >= feed.fullEveryMs;
+    let r: { readonly cursor: string | null; readonly refs: ReadonlySet<string> | null };
+    try {
+      r = await feed.orderChanges(fullDue ? null : prev.since, { signal: AbortSignal.timeout(this.d.timeoutMs) });
+    } catch (e) {
+      const msg = isOnecError(e) ? `${e.status} ${e.code}: ${e.message}` : String(e);
+      throw new SyncRunError('ONEC_UNAVAILABLE', `изменённые заказы 1С недоступны: ${msg}`.slice(0, 500));
+    }
+    const refs = fullDue ? null : r.refs;
+    const fullAt = refs === null || prev === null ? new Date(nowMs).toISOString() : prev.fullAt;
+    return { refs, next: r.cursor ? { since: r.cursor, fullAt } : null };
+  }
+
+  /** Открытые заказы, переданные в 1С (недавние при `recentDays`), — по кругу `onec_last_sync_at NULLS FIRST`. */
+  protected async openOrders(limit: number): Promise<OpenOrderRow[]> {
+    const recentDays = this.d.recentDays ?? null;
+    const open = await this.d.db.execute<OpenOrderRow>(sql`
+      SELECT o.id, o.status::text AS status, o.onec_sync_state::text AS onec_sync_state FROM orders o
+       WHERE o.status NOT IN ('draft','submit_failed','closed','cancelled')
+         AND (${recentDays}::int IS NULL OR o.created_at > now() - make_interval(days => ${recentDays}::int))
+         AND (o.onec_ref IS NOT NULL OR EXISTS (
+               SELECT 1 FROM onec_outbox x WHERE x.aggregate_type = 'order' AND x.aggregate_id = o.id
+                  AND x.operation = 'create' AND x.status IN ('sent','confirmed')))
+       ORDER BY o.onec_last_sync_at NULLS FIRST, o.created_at
+       LIMIT ${limit}`);
+    return open.rows;
+  }
+
+  /** Курсор ленты заказов — там же, где курсоры синхронизации (`sync_state.last_cursor`, 05 SYNC-037). */
+  protected async loadCursor(): Promise<string | null> {
+    const r = await this.d.db.execute<{ last_cursor: string | null }>(sql`
+      SELECT last_cursor FROM sync_state WHERE entity = 'order_status'`);
+    return r.rows[0]?.last_cursor ?? null;
+  }
+
+  protected async saveCursor(runId: string, c: OrderStatusFeedCursor): Promise<void> {
+    const v = formatOrderStatusFeedCursor(c);
+    await this.d.db.execute(sql`UPDATE sync_state SET last_cursor = ${v} WHERE entity = 'order_status'`);
+    await this.d.db.execute(sql`UPDATE sync_runs SET cursor_to = ${v} WHERE id = ${runId}::uuid`);
   }
 
   /** Применение документа 1С к заказу (также используется входящим обменом/`orders.onec-status-changed`). */

@@ -39,7 +39,11 @@ export interface ParsedReceivables {
   readonly overdueAmount: string | null;
   readonly overdueDays: number | null;
   readonly oldestDueDate: string | null;
-  readonly creditAllowed: boolean;
+  /**
+   * `null` — 1С условий соглашения не прислала (ОС_API, разбор с `creditTerms: 'absent'`): условия клиента в POS
+   * не перезаписываются (`writeReceivablesSnapshot`).
+   */
+  readonly creditAllowed: boolean | null;
   readonly creditLimit: string | null;
   readonly creditDays: number | null;
   readonly documents: readonly ParsedReceivableDocument[];
@@ -143,7 +147,15 @@ function canonical(v: unknown): string {
 export function parseOnecReceivables(
   body: unknown,
   expectedRef: string,
-  opts: { readonly receivedAt?: Date } = {},
+  opts: {
+    readonly receivedAt?: Date;
+    /**
+     * `absent` — источник условий соглашения не отдаёт (ОС_API `GET /customers/{id}/balance`): `creditAllowed`,
+     * `creditLimit`, `creditDays` должны быть `null` и в снимок не попадают. По умолчанию (`required`) — как в
+     * контракте расширения: `creditAllowed` обязателен (fail-closed).
+     */
+    readonly creditTerms?: 'required' | 'absent';
+  } = {},
 ): ParsedReceivables {
   const b = obj(body, 'body');
   const ref = b.customerRef;
@@ -160,7 +172,12 @@ export function parseOnecReceivables(
     const cap = Money.of(balance).isNegative() ? Money.ZERO : Money.of(balance);
     if (o.isNegative() || o.compare(cap) > 0) fail('overdueAmount', 'вне 0…max(balance, 0) (07 §5.31)');
   }
-  if (typeof b.creditAllowed !== 'boolean') fail('creditAllowed', 'ожидается boolean');
+  const termsAbsent = opts.creditTerms === 'absent';
+  if (termsAbsent) {
+    for (const k of ['creditAllowed', 'creditLimit', 'creditDays'] as const) {
+      if (b[k] !== null && b[k] !== undefined) fail(k, 'источник без условий соглашения — ожидается null');
+    }
+  } else if (typeof b.creditAllowed !== 'boolean') fail('creditAllowed', 'ожидается boolean');
   const creditLimit = moneyOrNull(b.creditLimit, 'creditLimit');
   if (creditLimit !== null && Money.of(creditLimit).isNegative()) fail('creditLimit', 'ожидается ≥ 0');
   if (!Array.isArray(b.documents)) fail('documents', 'ожидается массив');
@@ -205,7 +222,7 @@ export function parseOnecReceivables(
     overdueAmount,
     overdueDays: intOrNull(b.overdueDays, 'overdueDays'),
     oldestDueDate,
-    creditAllowed: b.creditAllowed,
+    creditAllowed: termsAbsent ? null : (b.creditAllowed as boolean),
     creditLimit,
     creditDays: intOrNull(b.creditDays, 'creditDays', 32_767),
     documents,

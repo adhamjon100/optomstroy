@@ -16,6 +16,7 @@ import { isOnecError } from '../../integrations/onec/onec-error.js';
 import { ONEC_GATEWAY, type OnecGateway } from '../../integrations/onec/onec-gateway.js';
 import { OnecReceivablesFormatError, parseOnecReceivables } from '../../sync/receivables/onec-receivables.parser.js';
 import { writeReceivablesSnapshotTx } from '../../sync/receivables/receivables-snapshot.writer.js';
+import { receivablesQuery } from '../../sync/receivables/receivables-sync.handler.js';
 import { ReceivablesRepository, type ReceivablesRow } from './receivables.repository.js';
 
 /** Ключ `app_settings` порога устаревания снимка (ядро §17.7). */
@@ -129,7 +130,12 @@ export class ReceivablesSnapshotService implements ReceivablesSnapshotPort {
     const ac = new AbortController();
     let timer: NodeJS.Timeout | undefined;
     try {
-      const call = this.onec.getCustomerReceivables(customer.onecRef, {
+      const q = receivablesQuery(
+        this.onec.mode,
+        customer.onecRef,
+        this.onec.mode === 'os_api' ? await this.repo.counterpartyRef(customerId) : null,
+      );
+      const call = this.onec.getCustomerReceivables(q.ref, {
         signal: ac.signal,
         ...(opts.actor?.requestId ? { requestId: opts.actor.requestId } : {}),
       });
@@ -140,7 +146,7 @@ export class ReceivablesSnapshotService implements ReceivablesSnapshotPort {
         }, timeoutMs);
       });
       const res = await Promise.race([call, timeout]);
-      const parsed = parseOnecReceivables(res.body, customer.onecRef, { receivedAt: this.now() });
+      const parsed = parseOnecReceivables(res.body, q.ref, { receivedAt: this.now(), creditTerms: q.creditTerms });
       await writeReceivablesSnapshotTx(this.pool, customerId, parsed);
       const snap = await this.snapshot(null, customerId);
       // Снимок записан (или в БД уже более новый) — строка есть всегда.

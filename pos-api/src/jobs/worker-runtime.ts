@@ -5,6 +5,7 @@ import type { Logger } from 'pino';
 import { SYNC_ENTITY_VALUES, type SyncEntity } from '../common/enums.js';
 import { QUEUES } from '../common/jobs/contracts/queues.js';
 import { PG_BOSS_RUNTIME_OPTIONS } from '../common/jobs/pg-boss-runtime.js';
+import type { OnecApiCompatibility } from '../sync/alerts/onec-api-compat.js';
 import type { SchedulerConfig } from '../sync/scheduler/scheduler.config.js';
 import { ScheduleResolver, type SettingsSource } from '../sync/scheduler/schedule-resolver.js';
 import { IMAGES_GC_QUEUE, SYNC_ENTITY_QUEUES, type SyncJobPayload } from '../sync/scheduler/sync-queues.js';
@@ -49,6 +50,11 @@ export interface WorkerRuntimeOptions {
   readonly jobs?: Partial<Record<string, (job: { readonly id: string; readonly data: unknown }) => Promise<unknown>>>;
   /** Итог прогона сущности (алерты `consecutive_errors ≥ 3`, SYNC-038 — `createSyncWorkerWiring().onRunFinished`). */
   readonly onRunFinished?: (e: RunFinishedEvent) => Promise<void>;
+  /**
+   * Пауза обмена по версии API/расширения перед заданием сущности (`createSyncWorkerWiring().apiPause`: в
+   * `ONEC_MODE=os_api` — `OsApiVersionGuard`, проверка `GET /ping`); по умолчанию — отметка `sync_state.paused`.
+   */
+  readonly apiPause?: Pick<OnecApiCompatibility, 'active'>;
 }
 
 /**
@@ -179,6 +185,8 @@ export class WorkerRuntime {
       (entity) => this.o.handlers?.[entity] ?? stub,
       this.o.pool,
       log.child({ component: 'sync' }),
+      undefined,
+      this.o.apiPause,
     );
     const poll = { pollingIntervalSeconds: cfg.pollingIntervalSeconds, batchSize: 1 };
 

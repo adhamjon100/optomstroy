@@ -93,6 +93,8 @@ export async function writeReceivablesSnapshot(
       ],
     );
   }
+  // ОС_API условий соглашения не отдаёт (`creditAllowed = null`): условия клиента в POS не трогаем.
+  if (s.creditAllowed === null) return { applied: true };
   await client.query(
     `UPDATE customers
         SET credit_allowed = $2, credit_limit = $3::numeric, credit_days = $4, row_version = row_version + 1,

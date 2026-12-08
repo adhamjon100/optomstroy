@@ -26,6 +26,7 @@ import {
   osApiMoney,
   osApiQty,
 } from '../../integrations/onec/onec-osapi.mapping.js';
+import { osApiLocalNow, osApiLocalShift } from '../../integrations/onec/onec-osapi.gateway.js';
 import type { CatalogFullSource, CatalogReadKind, CatalogReadPage } from './catalog-source.js';
 
 /**
@@ -54,6 +55,14 @@ import type { CatalogFullSource, CatalogReadKind, CatalogReadPage } from './cata
  * Выгрузки кэшируются на `cacheTtlMs` (по умолчанию 60 с): сущности одного прогона по расписанию (`categories`,
  * `products`, `variants`… читают одни и те же `/items`) не дёргают 1С повторно. Одновременные запросы одной
  * выгрузки объединяются.
+ *
+ * Инкремент товаров по дате изменения (`itemsChangedSince`, `ONEC_OSAPI_ITEMS_CHANGED_SINCE`; Module.bsl 0.2.64
+ * `Товары`: `Н.ДатаИзменения >= &ИзмененоС`): полный список `/items` держится в памяти и дополняется ответом
+ * `GET /items?changedSince=` (только изменённые), полная выгрузка — при старте и раз в `fullReloadHours`. Инкремент
+ * наборов `units`/`categories`/`products` (`readChanged`) отдаёт только изменённые с прошлого прогона набора — без
+ * сверки удалённых (SYNC-006 по частичной выгрузке не выполняется); после каждой полной выгрузки набор один раз
+ * читается целиком со сверкой (удалённые из 1С совсем ловятся так). Индекс характеристик/упаковок для цен,
+ * остатков, штрихкодов — по полному списку в памяти; `/characteristics`, `/units`, цены и остатки — как прежде.
  */
 export interface OsApiCatalogSourceOptions {
   /** `ONEC_OSAPI_PRICE_TYPES`: UUID видов цен; пусто — все не удалённые. */
@@ -66,9 +75,36 @@ export interface OsApiCatalogSourceOptions {
   readonly now?: () => Date;
   /** Журнал предупреждений (пропущенные строки на непредставимых единицах); нет — молча. */
   readonly log?: { warn(obj: object, msg: string): void };
+  /** `ONEC_OSAPI_ITEMS_CHANGED_SINCE`: инкремент товаров `GET /items?changedSince=`; иначе — полной выгрузкой. */
+  readonly itemsChangedSince?: boolean;
+  /** `ONEC_OSAPI_FULL_RELOAD_HOURS`: полная выгрузка `/items` (и сверка наборов) не реже раза в столько часов. */
+  readonly fullReloadHours?: number;
 }
 
 export const OSAPI_CACHE_TTL_MS = 60_000;
+
+/**
+ * Перекрытие `changedSince` товаров: товар, записанный транзакцией, начатой раньше прошлого чтения, а завершённой
+ * позже, получит `ДатаИзменения` раньше курсора — такие перечитываются ещё раз (повтор без изменений не пишется,
+ * `source_hash`).
+ */
+export const OSAPI_ITEMS_OVERLAP_MS = 10 * 60_000;
+
+/** Наборы, которые строятся только из `/items` и поддерживают инкремент по дате изменения. */
+const ITEM_KINDS: ReadonlySet<CatalogReadKind> = new Set<CatalogReadKind>(['units', 'categories', 'products']);
+
+/** Полный список `/items` в памяти (инкремент `changedSince`). */
+interface ItemsState {
+  readonly map: Map<string, OsApiItem>;
+  /** Номер чтения, на котором строка пришла изменённой (полная выгрузка — все строки). */
+  readonly stamp: Map<string, number>;
+  /** Номер последнего чтения и последней полной выгрузки. */
+  seq: number;
+  fullSeq: number;
+  fullAt: number;
+  /** `changedSince` следующего чтения (местное время 1С); нет — следующее чтение полное. */
+  cursor: string | null;
+}
 
 type Endpoint = 'items' | 'characteristics' | 'units' | 'barcodes' | 'warehouses' | 'priceTypes';
 
@@ -84,6 +120,11 @@ export class OsApiCatalogSource implements CatalogFullSource {
   /** Последний листинг набора (для `count` той же выгрузки, что была применена). */
   private readonly lastListing = new Map<CatalogReadKind, readonly OnecCatalogItem[]>();
   private snapshot: Date | undefined;
+  private readonly itemsIncremental: boolean;
+  private readonly fullReloadMs: number;
+  private itemsState: ItemsState | undefined;
+  /** Последнее прочтение набора из `/items`: номер чтения и полной выгрузки, по которым оно сделано. */
+  private readonly kindMark = new Map<CatalogReadKind, { readonly seq: number; readonly fullSeq: number }>();
 
   constructor(
     readonly client: OnecOsApiClient,
@@ -95,6 +136,8 @@ export class OsApiCatalogSource implements CatalogFullSource {
     this.ttl = opts.cacheTtlMs ?? OSAPI_CACHE_TTL_MS;
     this.now = opts.now ?? (() => new Date());
     this.log = opts.log;
+    this.itemsIncremental = opts.itemsChangedSince === true;
+    this.fullReloadMs = Math.max(1, opts.fullReloadHours ?? 6) * 3_600_000;
   }
 
   snapshotAt(): Date | undefined {
@@ -107,11 +150,46 @@ export class OsApiCatalogSource implements CatalogFullSource {
 
   async *readPages(kind: CatalogReadKind, startSkip: number): AsyncIterable<CatalogReadPage> {
     const all = await this.listing(kind);
+    const st = this.itemsState;
+    const mark = st && ITEM_KINDS.has(kind) ? { seq: st.seq, fullSeq: st.fullSeq } : undefined;
     this.lastListing.set(kind, all);
     for (let i = Math.max(0, startSkip); i < all.length; i += this.pageSize) {
       const items = all.slice(i, i + this.pageSize);
       yield { items, nextSkip: i + items.length };
     }
+    // Набор прочитан целиком (все страницы применены) — следующий инкремент отдаёт изменённые после этого чтения.
+    if (mark) this.kindMark.set(kind, mark);
+  }
+
+  /**
+   * Инкремент набора по дате изменения (`itemsChangedSince`): страницы ТОЛЬКО объектов, изменённых в 1С после
+   * прошлого полного прочтения набора; без сверки удалённых. `null` — нужна полная перечитка набора со сверкой
+   * (инкремент выключен, набор не из `/items`, набор ещё не читался после последней полной выгрузки `/items`).
+   */
+  async readChanged(kind: CatalogReadKind): Promise<AsyncIterable<CatalogReadPage> | null> {
+    if (!this.itemsIncremental || !ITEM_KINDS.has(kind)) return null;
+    await this.items();
+    const st = this.itemsState;
+    const last = this.kindMark.get(kind);
+    if (!st || !last || last.fullSeq !== st.fullSeq) return null;
+    const mark = { seq: st.seq, fullSeq: st.fullSeq };
+    const changed = [...st.map.entries()].filter(([ref]) => (st.stamp.get(ref) ?? 0) > last.seq).map(([, i]) => i);
+    const list = sortListing(itemListing(kind, changed));
+    return this.changedPages(kind, list, mark);
+  }
+
+  private async *changedPages(
+    kind: CatalogReadKind,
+    list: readonly OnecCatalogItem[],
+    mark: { readonly seq: number; readonly fullSeq: number },
+  ): AsyncIterable<CatalogReadPage> {
+    for (let i = 0; i < list.length; i += this.pageSize) {
+      const items = list.slice(i, i + this.pageSize);
+      yield { items, nextSkip: i + items.length };
+    }
+    this.kindMark.set(kind, mark);
+    // `count` (сверка количества SYNC-003) — по полному списку в памяти, а не по частичной выгрузке.
+    this.lastListing.set(kind, await this.listing(kind));
   }
 
   /** Число живых объектов набора — по той же выгрузке, что применена последней (SYNC-003/SYNC-006). */
@@ -192,25 +270,21 @@ export class OsApiCatalogSource implements CatalogFullSource {
 
   /** Набор в детерминированном порядке (см. выше: продолжение после обрыва по номеру позиции). */
   private async listing(kind: CatalogReadKind): Promise<OnecCatalogItem[]> {
-    const list = await this.unsortedListing(kind);
-    const owner = (i: OnecCatalogItem): string => ('ownerRef' in i && typeof i.ownerRef === 'string' ? i.ownerRef : '');
-    return list.sort((a, b) => cmp(owner(a), owner(b)) || cmp(a.ref, b.ref));
+    return sortListing(await this.unsortedListing(kind));
   }
 
   private async unsortedListing(kind: CatalogReadKind): Promise<OnecCatalogItem[]> {
     switch (kind) {
       case 'units':
-        return units(await this.items());
+      case 'categories':
+      case 'products':
+        return itemListing(kind, await this.items());
       case 'warehouses':
         return (await this.get('warehouses', () => this.client.warehouses())).items.flatMap(warehouse);
       case 'price_lists':
         return (await this.get('priceTypes', () => this.client.priceTypes())).items
           .flatMap(priceList)
           .filter((p) => this.priceTypes.size === 0 || this.priceTypes.has(p.ref));
-      case 'categories':
-        return (await this.items()).filter((i) => i.isGroup).flatMap((i) => nomenclature(i));
-      case 'products':
-        return (await this.items()).filter((i) => !i.isGroup).flatMap((i) => nomenclature(i));
       case 'packagings':
         return packagings(await this.items(), await this.units());
       case 'variants':
@@ -256,7 +330,43 @@ export class OsApiCatalogSource implements CatalogFullSource {
   }
 
   private async items(): Promise<readonly OsApiItem[]> {
-    return (await this.get('items', () => this.client.items())).items;
+    if (!this.itemsIncremental) return (await this.get('items', () => this.client.items())).items;
+    return (await this.get('items', () => this.loadItems())).items;
+  }
+
+  /**
+   * Полный список `/items` в памяти: полная выгрузка при старте, без курсора и раз в `fullReloadMs`; иначе
+   * `GET /items?changedSince=<курсор>` и слияние по ссылке (пришедшая строка заменяет прежнюю; помеченные на
+   * удаление приходят с `deleted=true`). Курсор — наибольшая `changedAt` товаров (часы 1С) минус перекрытие;
+   * дата из будущего (позже «сейчас» по Бишкеку + 1 ч) в курсор не берётся.
+   */
+  private async loadItems(): Promise<OsApiList<OsApiItem>> {
+    const at = this.now().getTime();
+    const prev = this.itemsState;
+    const full = !prev || prev.cursor === null || at - prev.fullAt >= this.fullReloadMs;
+    const list = await this.client.items(undefined, full ? undefined : (prev.cursor ?? undefined));
+    const st: ItemsState = full
+      ? { map: new Map(), stamp: new Map(), seq: (prev?.seq ?? 0) + 1, fullSeq: 0, fullAt: at, cursor: null }
+      : { ...prev, seq: prev.seq + 1 };
+    if (full) st.fullSeq = st.seq;
+    let maxChanged: string | null = full ? null : prev.cursor;
+    const limit = osApiLocalShift(osApiLocalNow(this.now()), 3_600_000) ?? '';
+    for (const i of list.items) {
+      const ref = osApiRef(i.id);
+      if (!ref) continue;
+      const old = st.map.get(ref);
+      if (full || !old || JSON.stringify(old) !== JSON.stringify(i)) st.stamp.set(ref, st.seq);
+      st.map.set(ref, i);
+      const c = localChangedAt(i.changedAt);
+      if (c && c <= limit && (maxChanged === null || c > maxChanged)) maxChanged = c;
+    }
+    if (full) st.cursor = maxChanged ? osApiLocalShift(maxChanged, -OSAPI_ITEMS_OVERLAP_MS) : null;
+    else if (maxChanged && maxChanged !== prev.cursor) {
+      const next = osApiLocalShift(maxChanged, -OSAPI_ITEMS_OVERLAP_MS);
+      if (next && (prev.cursor === null || next > prev.cursor)) st.cursor = next;
+    }
+    this.itemsState = st;
+    return { items: [...st.map.values()] };
   }
   private async characteristics(): Promise<readonly OsApiCharacteristic[]> {
     return (await this.get('characteristics', () => this.client.characteristics())).items;
@@ -285,6 +395,25 @@ export class OsApiCatalogSource implements CatalogFullSource {
 
 function cmp(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function sortListing(list: OnecCatalogItem[]): OnecCatalogItem[] {
+  const owner = (i: OnecCatalogItem): string => ('ownerRef' in i && typeof i.ownerRef === 'string' ? i.ownerRef : '');
+  return list.sort((a, b) => cmp(owner(a), owner(b)) || cmp(a.ref, b.ref));
+}
+
+/** Наборы из `/items`: базовые единицы, группы, товары. */
+function itemListing(kind: CatalogReadKind, items: readonly OsApiItem[]): OnecCatalogItem[] {
+  if (kind === 'units') return units(items);
+  if (kind === 'categories') return items.filter((i) => i.isGroup).flatMap((i) => nomenclature(i));
+  return items.filter((i) => !i.isGroup).flatMap((i) => nomenclature(i));
+}
+
+/** `changedAt` 1С (местное время без зоны) → `ГГГГ-ММ-ДДТЧЧ:ММ:СС`; пустая дата 1С (`0001-01-01…`) — `null`. */
+function localChangedAt(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})/.exec(v.trim());
+  return m && !m[1].startsWith('0001-') ? m[1] : null;
 }
 
 function* chunk<T>(rows: readonly T[], size: number): Generator<readonly T[]> {

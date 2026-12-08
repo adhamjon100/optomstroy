@@ -1,0 +1,24 @@
+{
+  "items": [
+    {
+      "id": "c1000000-0000-4000-8000-000000000010",
+      "isGroup": false,
+      "parentId": "c1000000-0000-4000-8000-000000000001",
+      "code": "00010",
+      "name": "Смесь тестовая М-1 (новая упаковка)",
+      "deleted": false,
+      "fullName": "Смесь тестовая М-1 (полное)",
+      "sku": "ART-00010",
+      "type": "Запас",
+      "categoryId": "d1000000-0000-4000-8000-000000000001",
+      "categoryName": "Категория",
+      "baseUnitId": "e1000000-0000-4000-8000-000000000001",
+      "baseUnitName": "кг",
+      "hasCharacteristics": false,
+      "weighted": true,
+      "inactive": false,
+      "hasPicture": false,
+      "changedAt": "2026-11-24T10:55:00"
+    }
+  ]
+}

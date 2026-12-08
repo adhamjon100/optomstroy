@@ -6,6 +6,12 @@ import { PG_POOL } from '../../common/db/database.module.js';
 import { SYNC_ENTITY_VALUES, type SyncEntity } from '../../common/enums.js';
 import { PgBossService } from '../../common/jobs/pg-boss.service.js';
 import { PermissionCatalog } from '../../common/rbac/permission-catalog.js';
+import {
+  OSAPI_DEFAULT_MIN_VERSION,
+  OSAPI_DEFAULT_TESTED_VERSION,
+  type OsApiVersionStatus,
+  osApiVersionStatus,
+} from '../../integrations/onec/onec-osapi.gateway.js';
 import { iso, SYNC_API_OPTIONS, type SyncApiOptions } from './sync-api.common.js';
 import { presentCounts, type SyncCountsDto } from './sync-api.presenters.js';
 
@@ -45,6 +51,20 @@ export interface SyncStatusDto {
   entities: SyncEntityStatusDto[];
   outbox: { pending?: number; failed: number; dead: number };
   pendingManualOrders?: { count: number; oldestAt: string | null; slaMin: number; overSla: boolean };
+  onecVersion?: SyncOnecVersionDto;
+}
+
+/**
+ * Версии 1С из последней проверки (`sync_node_state`, 05 SYNC-037) — только полный ответ. В `ONEC_MODE=os_api` —
+ * ещё минимальная и проверенная версии расширения ОС_API и `status`: `below_min` (обмен приостановлен),
+ * `above_tested` (предупреждение: версия новее проверенной, обмен идёт), `unknown` (версия не названа), `ok`.
+ */
+export interface SyncOnecVersionDto {
+  apiVersion: string | null;
+  extensionVersion: string | null;
+  minVersion?: string;
+  testedVersion?: string;
+  status?: OsApiVersionStatus;
 }
 
 const RULE_RE = /^FREQ=MINUTELY;INTERVAL=(\d+)$/;
@@ -136,6 +156,22 @@ export class SyncStatusService {
       ...(full
         ? { pendingManualOrders: { count: manual.count, oldestAt: iso(manual.oldestAt), slaMin, overSla } }
         : {}),
+      ...(full && (node.apiVersion !== null || node.extensionVersion !== null)
+        ? { onecVersion: this.onecVersion(node.apiVersion, node.extensionVersion) }
+        : {}),
+    };
+  }
+
+  private onecVersion(apiVersion: string | null, extensionVersion: string | null): SyncOnecVersionDto {
+    if (this.config.ONEC_MODE !== 'os_api') return { apiVersion, extensionVersion };
+    const minVersion = this.config.ONEC_OSAPI_MIN_VERSION || OSAPI_DEFAULT_MIN_VERSION;
+    const testedVersion = this.config.ONEC_OSAPI_TESTED_VERSION || OSAPI_DEFAULT_TESTED_VERSION;
+    return {
+      apiVersion,
+      extensionVersion,
+      minVersion,
+      testedVersion,
+      status: osApiVersionStatus(extensionVersion ?? '', minVersion, testedVersion),
     };
   }
 
@@ -176,12 +212,28 @@ export class SyncStatusService {
     return r.rows;
   }
 
-  private async node(): Promise<{ reachable: boolean; since: Date | null }> {
-    const r = await this.pool.query<{ onec_reachable: boolean; unreachable_since: Date | null }>(
-      `SELECT onec_reachable, unreachable_since FROM sync_node_state ORDER BY node LIMIT 1`,
+  private async node(): Promise<{
+    reachable: boolean;
+    since: Date | null;
+    apiVersion: string | null;
+    extensionVersion: string | null;
+  }> {
+    const r = await this.pool.query<{
+      onec_reachable: boolean;
+      unreachable_since: Date | null;
+      api_version: string | null;
+      extension_version: string | null;
+    }>(
+      `SELECT onec_reachable, unreachable_since, api_version, extension_version FROM sync_node_state
+        ORDER BY node LIMIT 1`,
     );
     const row = r.rows[0];
-    return { reachable: row ? row.onec_reachable : true, since: row?.unreachable_since ?? null };
+    return {
+      reachable: row ? row.onec_reachable : true,
+      since: row?.unreachable_since ?? null,
+      apiVersion: row?.api_version ?? null,
+      extensionVersion: row?.extension_version ?? null,
+    };
   }
 
   private async outbox(): Promise<{ pending: number; failed: number; dead: number }> {

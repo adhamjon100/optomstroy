@@ -56,6 +56,9 @@ export const QUEUES = {
   // Планшет магазина (ADR-115; 11 §6.2 «Алерты планшета магазина»; 16 §9): проверка сигналов администратору раз в
   // 5 мин — обработчик в модуле `kiosk` (src/kiosk/ops/kiosk-alerts.service.ts), при `KIOSK_MODE=false` — пусто.
   kioskAlerts: 'kiosk.alerts',
+  // Сотрудники из 1С (ADR-126, сверка со шлюзом заказчика 2026-12-08): блокировка в POS уволенных в 1С — раз в
+  // ONEC_OSAPI_POLL_SECONDS, только при ONEC_MODE=os_api и ONEC_OSAPI_STAFF_SYNC=true (src/jobs/staff).
+  usersOnecStaffSync: 'users.onec_staff_sync',
 } as const;
 
 export type QueueName = (typeof QUEUES)[keyof typeof QUEUES];

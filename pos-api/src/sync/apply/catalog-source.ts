@@ -51,6 +51,12 @@ export interface CatalogFullSource extends CatalogSliceSource {
   versions?(kind: CatalogReadKind): AsyncIterable<readonly OnecVersionKey[]>;
   /** Объекты по ключам (дочитывание изменённых, фаза 0). */
   fetchByKeys?(kind: CatalogReadKind, keys: readonly string[]): Promise<readonly OnecCatalogItem[]>;
+  /**
+   * Инкремент по дате изменения (ОС_API `changedSince`): страницы ТОЛЬКО изменённых объектов набора. Частичная
+   * выгрузка не сверяется: пометка не встреченных (SYNC-006) по ней не выполняется. `null` — набор нужно перечитать
+   * целиком со сверкой (нет базы, пора полной перечитки, набор не поддерживает инкремент).
+   */
+  readChanged?(kind: CatalogReadKind): Promise<AsyncIterable<CatalogReadPage> | null>;
 }
 
 function* chunks<T>(list: readonly T[], size: number): Generator<readonly T[]> {

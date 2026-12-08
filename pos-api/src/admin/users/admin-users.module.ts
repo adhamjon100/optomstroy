@@ -7,6 +7,7 @@ import { AdminUsersService } from './admin-users.service.js';
 import { EmergencyLoginCodeController } from './emergency-code/emergency-code.controller.js';
 import { EmergencyCodeRepository } from './emergency-code/emergency-code.repository.js';
 import { EmergencyLoginCodeService } from './emergency-code/emergency-code.service.js';
+import { OnecStaffSyncService } from './onec-staff/onec-staff-sync.service.js';
 import { AdminSharedModule } from './shared/admin-shared.module.js';
 
 /**
@@ -25,7 +26,9 @@ import { AdminSharedModule } from './shared/admin-shared.module.js';
     EmergencyLoginCodeService,
     IgnoreIdempotencyKeyGuard,
     HelloKeyService,
+    // Блокировка уволенных в 1С (ONEC_OSAPI_STAFF_SYNC): берёт pos-worker из контекста Nest (`users.onec_staff_sync`).
+    OnecStaffSyncService,
   ],
-  exports: [AdminUsersService, EmergencyLoginCodeService, AdminInvitationsModule],
+  exports: [AdminUsersService, EmergencyLoginCodeService, OnecStaffSyncService, AdminInvitationsModule],
 })
 export class AdminUsersModule {}

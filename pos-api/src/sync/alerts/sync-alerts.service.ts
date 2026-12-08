@@ -265,19 +265,24 @@ export class SyncAlertService {
   async onecApiIncompatible(info: {
     readonly apiVersion: string;
     readonly extensionVersion: string | null;
+    /** ОС_API: версия расширения ниже минимальной (`ONEC_OSAPI_MIN_VERSION`) — её значение. */
+    readonly extensionMinVersion?: string | null;
   }): Promise<number> {
     const bucket = Math.floor(Date.now() / (this.repeatMinutes * 60_000));
     const created = await this.notify(COUNT_MISMATCH_ROLES, {
       severity: 'error',
       title: 'Обмен с 1С приостановлен: несовместимая версия',
-      body:
-        `Расширение 1С сообщает версию API «${info.apiVersion}»` +
-        `${info.extensionVersion ? ` (расширение ${info.extensionVersion})` : ''}, POS поддерживает другую. ` +
-        'Обмен приостановлен, данные не потеряны. Обновите backend POS или расширение 1С.',
+      body: info.extensionMinVersion
+        ? `Версия расширения 1С ОС_API «${info.extensionVersion ?? '—'}» ниже минимальной ` +
+          `«${info.extensionMinVersion}». Обмен приостановлен, данные не потеряны. Обновите расширение 1С.`
+        : `Расширение 1С сообщает версию API «${info.apiVersion}»` +
+          `${info.extensionVersion ? ` (расширение ${info.extensionVersion})` : ''}, POS поддерживает другую. ` +
+          'Обмен приостановлен, данные не потеряны. Обновите backend POS или расширение 1С.',
       payload: {
         trigger: 'api_incompatible',
         apiVersion: info.apiVersion,
         ...(info.extensionVersion ? { extensionVersion: info.extensionVersion } : {}),
+        ...(info.extensionMinVersion ? { extensionMinVersion: info.extensionMinVersion } : {}),
       },
       dedupeKey: `sync_error:api_incompatible:${info.apiVersion}:${bucket}`,
     });
@@ -285,6 +290,40 @@ export class SyncAlertService {
       this.log.error(
         { apiVersion: info.apiVersion, extensionVersion: info.extensionVersion, recipients: created },
         'sync.alert.api_incompatible: несовместимая версия API расширения 1С (05 ONEC-095)',
+      );
+    }
+    return created;
+  }
+
+  /**
+   * Сотрудники из 1С (`ONEC_OSAPI_STAFF_SYNC`): прогон хотел заблокировать больше допустимой доли сотрудников POS —
+   * никто не заблокирован, нужна проверка администратором. Тревога `sync_error` администратору; повтор — не чаще раза
+   * в `repeatMinutes`. Текст — только числа, без номеров и ФИО.
+   */
+  async onecStaffSyncHalted(info: {
+    readonly candidates: number;
+    readonly activeStaff: number;
+    readonly maxBlockPercent: number;
+  }): Promise<number> {
+    const bucket = Math.floor(Date.now() / (this.repeatMinutes * 60_000));
+    const created = await this.notify(COUNT_MISMATCH_ROLES, {
+      severity: 'error',
+      title: 'Сотрудники из 1С: блокировка остановлена',
+      body:
+        `По данным 1С уволены ${info.candidates} из ${info.activeStaff} сотрудников POS — больше ` +
+        `${info.maxBlockPercent} %. Никто не заблокирован. Проверьте сотрудников и их телефоны в 1С.`,
+      payload: {
+        trigger: 'onec_staff_sync_halted',
+        candidates: info.candidates,
+        activeStaff: info.activeStaff,
+        maxBlockPercent: info.maxBlockPercent,
+      },
+      dedupeKey: `sync_error:onec_staff_sync:${bucket}`,
+    });
+    if (created > 0) {
+      this.log.error(
+        { ...info, recipients: created },
+        'sync.alert.onec_staff_sync_halted: блокировка уволенных в 1С остановлена (превышена доля)',
       );
     }
     return created;

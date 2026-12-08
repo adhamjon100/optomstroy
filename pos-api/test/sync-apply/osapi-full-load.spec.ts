@@ -2,6 +2,7 @@ import pino from 'pino';
 import { osApiDerivedRef } from '../../src/integrations/onec/onec-osapi.mapping.js';
 import { CatalogApplier } from '../../src/sync/apply/catalog-applier.js';
 import { CatalogFullLoadService } from '../../src/sync/apply/catalog-full-load.service.js';
+import { createOsApiOrderWarehousePicker } from '../../src/orders/worker/osapi-order-warehouse.js';
 import { OsApiCatalogSource } from '../../src/sync/apply/osapi-catalog.source.js';
 import { createRunTracker } from '../../src/sync/apply/run-tracker.js';
 import { type CatalogFixture, startCatalogFixture } from '../support/catalog-fixture.js';
@@ -18,14 +19,17 @@ const silent = pino({ level: 'silent' });
 const R = OSAPI_REFS;
 let server: EmbeddedPg;
 let fx: CatalogFixture;
+let incr: CatalogFixture;
 
 beforeAll(async () => {
   server = new EmbeddedPg();
   await server.start();
   fx = await startCatalogFixture({ pg: server, database: 'osapi_full', skipLoad: true });
+  incr = await startCatalogFixture({ pg: server, database: 'osapi_incr', skipLoad: true });
 });
 
 afterAll(async () => {
+  await incr?.stop();
   await fx?.stop();
   await server?.stop();
 });
@@ -151,5 +155,90 @@ describe('ADR-126: ОС_API → реплики каталога', () => {
     );
     expect(wh.rows[0]?.deletion_mark).toBe(true);
     expect(t.requests.every((x) => x.method === 'GET')).toBe(true);
+  });
+});
+
+describe('П.6б, П.8: инкремент товаров по changedSince и склад заказа по реплике остатков', () => {
+  const enc = (v: string): string => encodeURIComponent(v);
+
+  it('инкремент: применяются только изменённые товары, не попавшие в выгрузку не помечаются удалёнными (SYNC-006)', async () => {
+    const svc = new CatalogFullLoadService(incr.pool, new CatalogApplier(), createRunTracker(incr.pool), silent);
+    await svc.loadAll(new OsApiCatalogSource(osApiTestClient(standardOsApi())), 'full', 'manual');
+    let now = Date.parse('2026-11-24T04:00:00Z');
+    const t = standardOsApi()
+      .on(`/items?changedSince=${enc('2026-11-20T08:20:00')}`, { body: OSAPI_FIXTURE('items-changed.json') })
+      .on(`/items?changedSince=${enc('2026-11-24T10:45:00')}`, { body: { items: [] } });
+    const source = new OsApiCatalogSource(osApiTestClient(t), {
+      itemsChangedSince: true,
+      fullReloadHours: 6,
+      now: () => new Date(now),
+    });
+    // Первый прогон после старта — полная выгрузка со сверкой.
+    const first = await svc.run({ entity: 'products', mode: 'incremental', source });
+    expect(first.status).toBe('success');
+    expect(t.paths()).toEqual(['/items', '/units']);
+
+    now += 2 * 60_000;
+    const second = await svc.run({ entity: 'products', mode: 'incremental', source });
+    expect(second.status).toBe('success');
+    expect(second.counts?.markedDeleted ?? 0).toBe(0);
+    expect(t.paths()).toContain(`/items?changedSince=${enc('2026-11-20T08:20:00')}`);
+    const q = await incr.pool.query<{ ref: string; name: string; deletion_mark: boolean }>(
+      `SELECT onec_ref::text AS ref, name, deletion_mark FROM products WHERE onec_ref = ANY($1::uuid[]) ORDER BY onec_ref`,
+      [[R.CEM, R.PNT, R.TIL]],
+    );
+    expect(q.rows).toEqual([
+      { ref: R.CEM, name: 'Смесь тестовая М-1 (новая упаковка)', deletion_mark: false },
+      { ref: R.PNT, name: expect.any(String), deletion_mark: false },
+      { ref: R.TIL, name: expect.any(String), deletion_mark: false },
+    ]);
+    const mismatch = await incr.pool.query(
+      `SELECT 1 FROM sync_errors WHERE entity = 'products' AND error_code = 'COUNT_MISMATCH'`,
+    );
+    expect(mismatch.rowCount).toBe(0);
+
+    // Изменений нет — пустой инкремент, ничего не помечено.
+    now += 2 * 60_000;
+    const third = await svc.run({ entity: 'products', mode: 'incremental', source });
+    expect(third.counts?.markedDeleted ?? 0).toBe(0);
+    expect(t.paths().filter((p) => p === '/items')).toHaveLength(1);
+    expect(t.requests.every((x) => x.method === 'GET')).toBe(true);
+  });
+
+  it('склад заказа: первый склад списка, где по stock_balances хватает всех строк; иначе null; без запросов в 1С', async () => {
+    const pick = createOsApiOrderWarehousePicker(incr.pool, [R.WH1, R.WH2]);
+    const variant = await incr.pool.query<{ product: string; ref: string | null }>(
+      `SELECT p.onec_ref::text AS product, v.onec_ref::text AS ref FROM product_variants v
+         JOIN products p ON p.id = v.product_id
+        WHERE p.onec_ref = ANY($1::uuid[]) AND EXISTS (SELECT 1 FROM stock_balances s WHERE s.variant_id = v.id)`,
+      [[R.CEM, R.TIL]],
+    );
+    const ref = (product: string) => variant.rows.find((r) => r.product === product)?.ref ?? null;
+    const order = (lines: { productRef: string; quantity: string }[], warehouseRef: string | null = null) => ({
+      externalId: 'x',
+      warehouseRef,
+      lines: lines.map((l) => ({ ...l, variantRef: ref(l.productRef) })),
+    });
+    // Остатки фикстуры: смесь — 70 свободно на WH1, плитка — 12,5 на WH2.
+    expect(
+      await pick(
+        order([
+          { productRef: R.CEM, quantity: '50.000' },
+          { productRef: R.CEM, quantity: '20.000' },
+        ]),
+      ),
+    ).toBe(R.WH1);
+    expect(await pick(order([{ productRef: R.TIL, quantity: '12.500' }]))).toBe(R.WH2);
+    expect(await pick(order([{ productRef: R.CEM, quantity: '70.001' }]))).toBeNull();
+    expect(
+      await pick(
+        order([
+          { productRef: R.CEM, quantity: '1.000' },
+          { productRef: R.TIL, quantity: '1.000' },
+        ]),
+      ),
+    ).toBeNull();
+    // Склад у заказа уже есть — хук ничего не выбирает.
+    expect(await pick(order([{ productRef: R.CEM, quantity: '1.000' }], R.WH2))).toBeNull();
   });
 });

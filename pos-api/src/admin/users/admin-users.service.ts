@@ -1,5 +1,10 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { applyAuditGucs, auditContextFromRequest } from '../../common/audit/audit-context.js';
+import {
+  type AuditContext,
+  applyAuditGucs,
+  auditContextFromRequest,
+  systemActor,
+} from '../../common/audit/audit-context.js';
 import { HelloKeyService } from '../../auth/sessions/hello-key.service.js';
 import { AuditService } from '../../common/audit/audit.service.js';
 import type { DbExecutor } from '../../common/audit/db-executor.js';
@@ -14,6 +19,7 @@ import { SessionsRepository } from '../../users/sessions.repository.js';
 import { UserProfilesRepository } from '../../users/user-profiles.repository.js';
 import { UserRolesRepository } from '../../users/user-roles.repository.js';
 import { UsersRepository } from '../../users/users.repository.js';
+import type { UserRow } from '../../users/users.types.js';
 import { principalOf } from './shared/principal.js';
 import { type AdminUserDto, toAdminUserDto } from './admin-user.mapper.js';
 import type {
@@ -245,15 +251,7 @@ export class AdminUsersService {
           : { at: this.clock.now() },
         tx,
       );
-      let revokedIds: string[] = [];
-      let invitations: string[] = [];
-      let keys = 0;
-      if (body.blocked) {
-        revokedIds = await this.sessions.revokeAllForUser(id, 'blocked', {}, tx);
-        keys = (await this.helloKeys.revoke({ userId: id }, 'blocked', ctx, tx)).length;
-        if (user.phoneE164) invitations = await this.repo.revokePendingInvitationsForPhone(user.phoneE164, tx);
-        await this.users.bumpPermissionsVersion(id, tx);
-      }
+      const access = body.blocked ? await this.revokeAccess(id, user, ctx, tx) : NO_REVOKE;
       await this.audit.write(
         ctx,
         {
@@ -261,21 +259,66 @@ export class AdminUsersService {
           entityType: 'user',
           entityId: id,
           before: { status: user.status },
-          after: {
-            status: target,
-            revokedSessions: revokedIds.length,
-            revokedInvitations: invitations.length,
-            ...(keys > 0 ? { revokedHelloKeys: keys } : {}),
-          },
+          after: { status: target, ...revokeSummary(access) },
           reason,
           stepUpMethod: verifiedStepUp(req)?.method ?? null,
         },
         tx,
       );
-      return revokedIds;
+      return access.sessionIds;
     });
     this.invalidate(id, revoked);
     return toAdminUserDto(await this.load(id), isAdminActor(actor));
+  }
+
+  /**
+   * Блокировка системой (не администратором): сотрудник уволен в 1С (`ONEC_OSAPI_STAFF_SYNC`, задание
+   * `users.onec_staff_sync`). Те же последствия, что у `POST /admin/users/{id}/block` (`revokeAccess`: сессии, ключи
+   * Windows Hello, приглашения номера, `permissions_version++`) и аудит `user.blocked` с причиной; актор — система
+   * (`app.system`, `blocked_by_user_id = NULL`). Разблокировки системой нет — только администратором.
+   * Отказы без изменений (в транзакции, под блокировкой строки): цель не `kind=staff`, не `active`, с ролью `owner`
+   * (как `owner_role_reserved` политики целей) и последний активный `admin` (строки прочих активных администраторов
+   * блокируются `FOR UPDATE` — параллельная блокировка администратором не оставит систему без администратора).
+   */
+  async blockBySystem(id: string, input: SystemBlockInput): Promise<SystemBlockOutcome> {
+    const reason = input.reason.trim();
+    if (reason.length < 5) throw new Error('blockBySystem: причина короче 5 символов (11 SEC-076)');
+    const ctx = systemActor(input.system);
+    const result = await this.db.transaction(async (tx) => {
+      await applyAuditGucs(tx, ctx);
+      const user = await this.repo.lockUser(id, tx);
+      if (!user) return { outcome: 'not_found' as const };
+      if (user.kind !== 'staff') return { outcome: 'not_staff' as const };
+      if (user.status !== 'active') return { outcome: 'not_active' as const };
+      const roles = await this.roles.activeRoleCodes(id, tx);
+      if (roles.includes('owner')) return { outcome: 'owner' as const };
+      if (roles.includes('admin') && (await this.repo.lockOtherActiveAdmins(id, tx)) === 0) {
+        return { outcome: 'last_admin' as const };
+      }
+      await this.users.setStatus(
+        id,
+        'blocked',
+        { blockedByUserId: null, blockReason: reason, at: this.clock.now() },
+        tx,
+      );
+      const access = await this.revokeAccess(id, user, ctx, tx);
+      await this.audit.write(
+        ctx,
+        {
+          action: 'user.blocked',
+          entityType: 'user',
+          entityId: id,
+          ...(input.onecRef ? { onecRef: input.onecRef } : {}),
+          before: { status: user.status },
+          after: { status: 'blocked', by: input.system, ...revokeSummary(access), ...input.details },
+          reason,
+        },
+        tx,
+      );
+      return { outcome: 'blocked' as const, sessionIds: access.sessionIds };
+    });
+    if (result.outcome === 'blocked') this.invalidate(id, result.sessionIds);
+    return result.outcome;
   }
 
   /**
@@ -340,6 +383,20 @@ export class AdminUsersService {
     });
   }
 
+  /**
+   * Отзыв доступа заблокированного (08 §4.18.3): все сессии (`revoke_reason=blocked`), живые ключи Windows Hello
+   * (ADR-116), действующие приглашения номера, `permissions_version++`. Общий для блокировки администратором и системой.
+   */
+  private async revokeAccess(id: string, user: UserRow, ctx: AuditContext, tx: DbExecutor): Promise<RevokedAccess> {
+    const sessionIds = await this.sessions.revokeAllForUser(id, 'blocked', {}, tx);
+    const helloKeys = (await this.helloKeys.revoke({ userId: id }, 'blocked', ctx, tx)).length;
+    const invitations = user.phoneE164
+      ? (await this.repo.revokePendingInvitationsForPhone(user.phoneE164, tx)).length
+      : 0;
+    await this.users.bumpPermissionsVersion(id, tx);
+    return { sessionIds, helloKeys, invitations };
+  }
+
   async load(id: string): Promise<AdminUserRecord> {
     const r = await this.repo.findRecord(id);
     if (!r) throw notFound();
@@ -357,6 +414,36 @@ export class AdminUsersService {
     this.authState.invalidateUser(userId);
     for (const sid of sessionIds) this.authState.invalidateSession(sid);
   }
+}
+
+/** Блокировка системой (`blockBySystem`). */
+export interface SystemBlockInput {
+  /** Причина в `users.block_reason` и аудите (≥ 5 символов, 11 SEC-076). */
+  readonly reason: string;
+  /** Системный процесс (`app.system`, `after.by` аудита). */
+  readonly system: string;
+  /** Ссылка 1С основания (сотрудник) — `audit_logs.onec_ref`. */
+  readonly onecRef?: string | null;
+  /** Дополнительные поля `after` аудита (без ПДн). */
+  readonly details?: Readonly<Record<string, unknown>>;
+}
+
+export type SystemBlockOutcome = 'blocked' | 'not_found' | 'not_staff' | 'not_active' | 'owner' | 'last_admin';
+
+interface RevokedAccess {
+  readonly sessionIds: string[];
+  readonly helloKeys: number;
+  readonly invitations: number;
+}
+
+const NO_REVOKE: RevokedAccess = { sessionIds: [], helloKeys: 0, invitations: 0 };
+
+function revokeSummary(a: RevokedAccess): Record<string, number> {
+  return {
+    revokedSessions: a.sessionIds.length,
+    revokedInvitations: a.invitations,
+    ...(a.helloKeys > 0 ? { revokedHelloKeys: a.helloKeys } : {}),
+  };
 }
 
 function notFound(): ProblemException {

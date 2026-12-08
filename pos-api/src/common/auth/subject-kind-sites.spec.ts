@@ -109,6 +109,24 @@ const SITES: readonly Site[] = [
     why: 'цель kind=kiosk отклонена раньше — canAssignRole первой проверкой 403 kiosk_target (11 SEC-142, T-2); здесь staff и customer',
   },
   {
+    file: 'src/admin/users/admin-users.service.ts',
+    code: "if (user.kind !== 'staff') return { outcome: 'not_staff' as const };",
+    decision: 'keep',
+    why: 'blockBySystem (сверка сотрудников с 1С) — блокируется только kind=staff; kiosk и customer → not_staff, без изменений',
+  },
+  {
+    file: 'src/admin/users/admin-users.repository.ts',
+    code: "WHERE r.code = 'admin' AND u.status = 'active' AND u.kind = 'staff' AND u.deleted_at IS NULL",
+    decision: 'keep',
+    why: 'lockOtherActiveAdmins — защита «последний активный admin» считает только сотрудников; у планшета роли admin нет',
+  },
+  {
+    file: 'src/admin/users/admin-users.repository.ts',
+    code: "WHERE u.kind = 'staff' AND u.status = 'active' AND u.deleted_at IS NULL",
+    decision: 'keep',
+    why: 'activeStaffForOnecSync — в сверку с 1С идут только сотрудники; kind=kiosk не выбирается и системой не блокируется',
+  },
+  {
     file: 'src/admin/users/shared/target-policy.ts',
     code: "if (target.kind === 'customer') return forbid('customer_target');",
     decision: 'staff-only',

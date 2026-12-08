@@ -8,6 +8,7 @@ import { isOnecError } from '../../integrations/onec/onec-error.js';
 import { OSAPI_MANUAL_CODE, OSAPI_MANUAL_RECHECK_MS } from '../../integrations/onec/onec-osapi.gateway.js';
 import type { OnecGateway, OnecJsonObject, OnecResult } from '../../integrations/onec/onec-gateway.js';
 import { classifyOnecResult } from '../../sales-domain/outbox/outbox-status.js';
+import type { OsApiWritePause } from '../alerts/osapi-version-guard.js';
 import { deliverCustomerCreate } from './customer-outbox.route.js';
 
 export interface OnecOutboxDeliveryOptions {
@@ -27,7 +28,22 @@ export interface OnecOutboxDeliveryOptions {
    * (после повтора возраст отсчитывается заново). Не задан — проверки нет.
    */
   readonly parkStaleAfterMs?: number;
+  /**
+   * ОС_API (`ONEC_OSAPI_AUTO_WAREHOUSE`): склад 1С для заказа с пустым `warehouseRef` — по реплике остатков POS,
+   * без запросов в 1С (`createOsApiOrderWarehousePicker`). `null` — склад не выбран, тело не меняется (заказ
+   * паркуется шлюзом, как прежде). Сохранённый `payload` не меняется.
+   */
+  readonly orderWarehouse?: (request: OnecJsonObject) => Promise<string | null>;
+  /**
+   * ОС_API с записью заказов: пауза по версии расширения (`OsApiVersionGuard.writePause`, `ONEC_OSAPI_MIN_VERSION`).
+   * Действует — `order/create` в 1С не отправляется (`post:false`/`reserve:false` подтверждены только с минимальной
+   * версии), строка паркуется с повторной проверкой через `OSAPI_WRITE_PAUSE_RECHECK_MS`, попытка не засчитывается.
+   */
+  readonly writePause?: OsApiWritePause;
 }
+
+/** Повторная проверка заказа, отложенного из-за паузы по версии расширения ОС_API (мс). */
+export const OSAPI_WRITE_PAUSE_RECHECK_MS = 5 * 60_000;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -110,6 +126,18 @@ export class OnecOutboxDelivery implements OutboxDeliveryPort {
           'автоматически не отправляется; отправить: «Повторить» в очереди «в 1С» или отменить заказ',
       };
     }
+    if (route === 'order/create' && this.opts.writePause) {
+      const pause = await this.opts.writePause.writePause();
+      if (pause) {
+        return {
+          kind: 'parked',
+          message:
+            'запись заказов в 1С приостановлена: версия расширения ОС_API ниже минимальной (ONEC_OSAPI_MIN_VERSION) ' +
+            `или не названа — заказ не отправлен, повторная проверка через 5 мин. ${pause.reason}`.slice(0, 2000),
+          recheckAfterMs: OSAPI_WRITE_PAUSE_RECHECK_MS,
+        };
+      }
+    }
     const signal = AbortSignal.timeout(this.opts.timeoutMs);
     // `attempt` — номер попытки: ОС_API на повторе сначала проверяет, не создан ли заказ прошлой попыткой.
     const callOpts = { signal, requestId: row.id, attempt: row.attempts };
@@ -118,9 +146,11 @@ export class OnecOutboxDelivery implements OutboxDeliveryPort {
       switch (route) {
         case 'order/create':
           res = await this.gateway.createOrder(
-            this.withOrderExtras(
-              withDependencyCustomer({ ...payload, externalId: row.externalId }, row.dependencyCustomer),
-              row,
+            await this.withOrderWarehouse(
+              this.withOrderExtras(
+                withDependencyCustomer({ ...payload, externalId: row.externalId }, row.dependencyCustomer),
+                row,
+              ),
             ),
             callOpts,
           );
@@ -193,6 +223,13 @@ export class OnecOutboxDelivery implements OutboxDeliveryPort {
       onecStatus: str(body.status),
       response: body,
     };
+  }
+
+  /** Склад заказа с пустым `warehouseRef` (хук `orderWarehouse`); без хука или без выбора — тело как есть. */
+  private async withOrderWarehouse(payload: OnecJsonObject): Promise<OnecJsonObject> {
+    if (!this.opts.orderWarehouse || str(payload.warehouseRef)) return payload;
+    const ref = await this.opts.orderWarehouse(payload);
+    return ref ? { ...payload, warehouseRef: ref } : payload;
   }
 
   /** Хвост до включения записи: первая попытка, ошибок не было, возраст больше `parkStaleAfterMs`. */

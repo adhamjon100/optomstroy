@@ -28,6 +28,9 @@ export type OnecAdaptersConfig = Pick<
   | 'ONEC_OSAPI_WRITE_ORDERS'
   | 'ONEC_OSAPI_DEFAULT_CUSTOMER'
   | 'ONEC_OSAPI_WAREHOUSES'
+  | 'ONEC_OSAPI_MIN_VERSION'
+  | 'ONEC_OSAPI_TESTED_VERSION'
+  | 'ONEC_OSAPI_RECEIVABLES'
 >;
 
 /** Транспорт 1С по конфигурации: `ONEC_CA_CERT_FILE`, `ONEC_MAX_CONCURRENCY`; `http://` — только `APP_ENV=dev`. */
@@ -130,6 +133,11 @@ export function onecAdapters(c: OnecAdaptersConfig, transport?: OnecHttpTranspor
         writeOrders: c.ONEC_OSAPI_WRITE_ORDERS === true,
         defaultCustomer: c.ONEC_OSAPI_DEFAULT_CUSTOMER?.trim() || null,
         warehouses: parseUuidList(c.ONEC_OSAPI_WAREHOUSES),
+        // Версия расширения: ниже минимальной — пауза обмена, выше проверенной — предупреждение.
+        ...(c.ONEC_OSAPI_MIN_VERSION ? { minVersion: c.ONEC_OSAPI_MIN_VERSION } : {}),
+        ...(c.ONEC_OSAPI_TESTED_VERSION ? { testedVersion: c.ONEC_OSAPI_TESTED_VERSION } : {}),
+        // Долг клиента `GET /customers/{id}/balance` (только чтение) — только при ONEC_OSAPI_RECEIVABLES=true.
+        receivables: c.ONEC_OSAPI_RECEIVABLES === true,
       }),
   };
 }

@@ -7,6 +7,21 @@ import { writeSyncError } from '../../jobs/sync-errors.writer.js';
 import { OnecReceivablesFormatError, parseOnecReceivables } from './onec-receivables.parser.js';
 import { writeReceivablesSnapshotTx } from './receivables-snapshot.writer.js';
 
+/**
+ * Ссылка запроса долга и форма ответа по режиму 1С. `os_api` (ОС_API `GET /customers/{id}/balance`): ссылка —
+ * контрагент 1С (`onec_counterparty_ref`, иначе `onec_ref` — как у записи заказа), условий соглашения в ответе нет
+ * (`creditTerms: 'absent'`). Прочие режимы — `onec_ref` и контракт расширения.
+ */
+export function receivablesQuery(
+  mode: OnecGateway['mode'],
+  onecRef: string,
+  counterpartyRef: string | null,
+): { readonly ref: string; readonly creditTerms: 'required' | 'absent' } {
+  return mode === 'os_api'
+    ? { ref: counterpartyRef ?? onecRef, creditTerms: 'absent' }
+    : { ref: onecRef, creditTerms: 'required' };
+}
+
 export interface ReceivablesSyncOptions {
   /** Таймаут одного запроса долга клиента, мс (по умолчанию 15 000 — фоновый прогон, не касса). */
   readonly timeoutMs?: number;
@@ -21,6 +36,7 @@ export interface ReceivablesSyncOptions {
 interface Target {
   readonly id: string;
   readonly onec_ref: string;
+  readonly counterparty_ref: string | null;
 }
 
 /**
@@ -46,7 +62,7 @@ export class ReceivablesSyncHandler implements SyncEntityHandler {
     const months = this.opts.activeMonths ?? 12;
     const targets = (
       await this.pool.query<Target>(
-        `SELECT c.id, c.onec_ref FROM customers c
+        `SELECT c.id, c.onec_ref, c.onec_counterparty_ref::text AS counterparty_ref FROM customers c
           WHERE c.onec_ref IS NOT NULL AND NOT c.deletion_mark AND c.deleted_at IS NULL AND NOT c.is_retail_default
             AND (c.credit_allowed
                  OR EXISTS (SELECT 1 FROM receivables r WHERE r.customer_id = c.id)
@@ -95,9 +111,10 @@ export class ReceivablesSyncHandler implements SyncEntityHandler {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), this.opts.timeoutMs ?? 15_000);
     try {
-      const res = await this.gateway.getCustomerReceivables(t.onec_ref, { signal: ac.signal, requestId: ctx.jobId });
+      const q = receivablesQuery(this.gateway.mode, t.onec_ref, t.counterparty_ref);
+      const res = await this.gateway.getCustomerReceivables(q.ref, { signal: ac.signal, requestId: ctx.jobId });
       counts.fetched += 1;
-      const parsed = parseOnecReceivables(res.body, t.onec_ref, { receivedAt: new Date() });
+      const parsed = parseOnecReceivables(res.body, q.ref, { receivedAt: new Date(), creditTerms: q.creditTerms });
       const w = await writeReceivablesSnapshotTx(this.pool, t.id, parsed, 'sync');
       if (w.applied) counts.updated += 1;
       else counts.skipped += 1;

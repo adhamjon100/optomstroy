@@ -43,6 +43,7 @@ import { CustomerOrderChangeHandler } from '../../sync/apply/customer-order.chan
 import { DeferredDocumentsHandler } from '../../sync/apply/deferred-documents.handler.js';
 import { QrPaymentStatusChangeHandler } from '../../sync/apply/qr-payment-status.handler.js';
 import { OnecApiCompatibility } from '../../sync/alerts/onec-api-compat.js';
+import { OsApiVersionGuard, type OsApiWritePause } from '../../sync/alerts/osapi-version-guard.js';
 import { OnecAuthPause } from '../../sync/alerts/onec-auth-pause.js';
 import { ensurePaymentsQueues } from '../payments/payments-jobs.js';
 import { CatalogSyncHandler } from './catalog-sync.handler.js';
@@ -99,6 +100,13 @@ export interface SyncWorkerWiring {
   readonly authPause: OnecAuthPause;
   /** Пауза обмена при несовместимой версии API расширения (05 ONEC-095). */
   readonly apiCompat: OnecApiCompatibility;
+  /**
+   * Пауза обмена для `SyncJobProcessor`: в `ONEC_MODE=os_api` — `OsApiVersionGuard` (версия расширения по
+   * `GET /ping`, `ONEC_OSAPI_MIN_VERSION`/`ONEC_OSAPI_TESTED_VERSION`), иначе — `apiCompat` (отметка паузы).
+   */
+  readonly apiPause: Pick<OnecApiCompatibility, 'active'>;
+  /** Тот же `OsApiVersionGuard` (только `os_api` со шлюзом) — пауза записи заказов в 1С (канал outbox). */
+  readonly osApiWritePause: OsApiWritePause | undefined;
   readonly source: CatalogFullSource | null;
   readonly gateway: OnecGateway | undefined;
 }
@@ -152,6 +160,9 @@ export function createSyncWorkerWiring(o: SyncWorkerWiringOptions): SyncWorkerWi
   const changeJobs = new PgBossChangeJobPublisher((boss) => ensurePaymentsQueues(boss));
   const authPause = new OnecAuthPause(o.pool, { alerts, log: applyLog });
   const apiCompat = new OnecApiCompatibility(o.pool, { alerts, log: applyLog });
+  const osApiGuard =
+    o.config.ONEC_MODE === 'os_api' && gw ? new OsApiVersionGuard(gw, apiCompat, { log: applyLog }) : undefined;
+  const apiPause = osApiGuard ?? apiCompat;
   const changeHandlers =
     o.changeHandlers ??
     defaultChangeHandlers({ salesHistoryMonths: o.config.SALES_HISTORY_MONTHS, publisher: changeJobs, log: applyLog });
@@ -220,6 +231,8 @@ export function createSyncWorkerWiring(o: SyncWorkerWiringOptions): SyncWorkerWi
     changeJobs,
     authPause,
     apiCompat,
+    apiPause,
+    osApiWritePause: osApiGuard,
     source,
     gateway,
   };

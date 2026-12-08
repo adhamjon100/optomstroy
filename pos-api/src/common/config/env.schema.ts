@@ -61,6 +61,14 @@ export function isLoopbackUrl(url: string | undefined): boolean {
   }
 }
 
+/** Номер версии расширения ОС_API (`0.2.64`): от двух до четырёх чисел через точку. */
+const osApiVersionText = (def: string) =>
+  z
+    .string()
+    .trim()
+    .regex(/^\d{1,5}(\.\d{1,5}){1,3}$/, 'ожидается номер версии вида 0.2.64')
+    .default(def);
+
 const UUID_TEXT_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 /** Список UUID через запятую (`ONEC_OSAPI_PRICE_TYPES`, `ONEC_OSAPI_WAREHOUSES`): пусто → `[]`, нижний регистр. */
@@ -232,6 +240,33 @@ export const envShape = {
     .string()
     .optional()
     .refine((v) => v === undefined || v.trim() === '' || UUID_TEXT_RE.test(v.trim()), 'ожидается UUID'),
+  // Версия расширения ОС_API (`GET /ping` → `extensionVersion`): ниже минимальной — обмен приостанавливается
+  // (`paused_api`, как несовместимый API расширения); выше проверенной — предупреждение, работа продолжается.
+  // Минимальная — 0.2.9: на ней проверены все методы, которые читает POS (копия исходника расширения 0.2.9).
+  ONEC_OSAPI_MIN_VERSION: osApiVersionText('0.2.9'),
+  ONEC_OSAPI_TESTED_VERSION: osApiVersionText('0.2.64'),
+  // Долг клиента через ОС_API (`GET /customers/{id}/balance`, только чтение): по запросу при продаже в долг и в
+  // карточке клиента. Просрочки в ответе нет — снимок неполон, продажа в долг по нему не разрешается.
+  ONEC_OSAPI_RECEIVABLES: bool(false),
+  // Меньше нагрузки на 1С (только чтение, `changedSince` ОС_API): каталог — инкремент товаров и групп читает
+  // `GET /items?changedSince=` (только изменённые), полная перечитка `/items` со сверкой удалённых — раз в
+  // ONEC_OSAPI_FULL_RELOAD_HOURS; статусы заказов — `GET /orders?changedSince=` и `GET /orders/{id}` только по
+  // изменённым, ещё не подтверждённым и проведённым, но не отгруженным (накладная и чек ККМ не меняют дату изменения
+  // заказа), полный обход — раз в те же часы. Цены и остатки — как прежде, полным срезом.
+  ONEC_OSAPI_ITEMS_CHANGED_SINCE: bool(false),
+  ONEC_OSAPI_ORDERS_CHANGED_SINCE: bool(false),
+  ONEC_OSAPI_FULL_RELOAD_HOURS: int(6, 1, 168),
+  // Склад черновика, если у склада POS нет ссылки 1С, а в ONEC_OSAPI_WAREHOUSES несколько складов: первый склад
+  // списка, где по реплике остатков POS (`available`) хватает всех строк; иначе заказ ждёт оформления, как прежде.
+  ONEC_OSAPI_AUTO_WAREHOUSE: bool(false),
+  // Сотрудники из 1С (только чтение `GET /employees`): пользователь POS (сотрудник) связывается с сотрудником 1С по
+  // номеру телефона; если в успешном ответе 1С его номера нет ни у одного действующего сотрудника (уволен, помечен
+  // на удаление, «Недействителен»), пользователь POS блокируется, как блокировкой администратором (сессии отзываются,
+  // аудит `user.blocked` с причиной «уволен в 1С»). Разблокировка и создание пользователей — только администратором.
+  // Прогон — раз в ONEC_OSAPI_POLL_SECONDS. Больше ONEC_OSAPI_STAFF_MAX_BLOCK_PERCENT % сотрудников за прогон —
+  // тревога, никто не блокируется.
+  ONEC_OSAPI_STAFF_SYNC: bool(false),
+  ONEC_OSAPI_STAFF_MAX_BLOCK_PERCENT: int(20, 1, 100),
 
   // --- Синхронизация ---
   SYNC_STOCK_CRON: cron('*/10 * * * *'),
@@ -431,6 +466,17 @@ export const envSchema = z.object(envShape).superRefine((env, ctx) => {
   // Запись заказов черновиком через ОС_API (решение владельца 25.11.2026) — только в режиме os_api.
   if (env.ONEC_OSAPI_WRITE_ORDERS && env.ONEC_MODE !== 'os_api') {
     fail('ONEC_OSAPI_WRITE_ORDERS', 'true допустимо только при ONEC_MODE=os_api (запись заказов черновиком в ОС_API)');
+  }
+  if (env.ONEC_OSAPI_RECEIVABLES && env.ONEC_MODE !== 'os_api') {
+    fail('ONEC_OSAPI_RECEIVABLES', 'true допустимо только при ONEC_MODE=os_api (долг клиента из ОС_API)');
+  }
+  for (const key of [
+    'ONEC_OSAPI_ITEMS_CHANGED_SINCE',
+    'ONEC_OSAPI_ORDERS_CHANGED_SINCE',
+    'ONEC_OSAPI_AUTO_WAREHOUSE',
+    'ONEC_OSAPI_STAFF_SYNC',
+  ] as const) {
+    if (env[key] && env.ONEC_MODE !== 'os_api') fail(key, 'true допустимо только при ONEC_MODE=os_api');
   }
   if (env.QR_PROVIDER === 'onec' && env.ONEC_INBOUND_ENABLED) {
     fail('QR_PROVIDER', 'onec несовместим с ONEC_INBOUND_ENABLED=true (вариант C-2, 05 ONEC-065)');

@@ -91,6 +91,13 @@ export class OnecApiCompatibility {
   async check(health: {
     readonly apiVersion: string;
     readonly extensionVersion?: string | null;
+    /**
+     * Только ОС_API (`ONEC_MODE=os_api`): `false` — версия расширения ниже `ONEC_OSAPI_MIN_VERSION` или не названа
+     * (`OnecOsApiGateway.getHealth`); пауза — как при несовместимой `apiVersion`. Нет поля — не проверяется.
+     */
+    readonly extensionCompatible?: unknown;
+    /** Минимальная версия расширения (`ONEC_OSAPI_MIN_VERSION`) — для текста причины. */
+    readonly extensionMinVersion?: unknown;
   }): Promise<OnecApiPauseState | null> {
     const apiVersion = String(health.apiVersion);
     const extensionVersion = health.extensionVersion ? String(health.extensionVersion) : null;
@@ -101,15 +108,20 @@ export class OnecApiCompatibility {
            OR sync_node_state.extension_version IS DISTINCT FROM EXCLUDED.extension_version`,
       [NODE, apiVersion.slice(0, 64), extensionVersion?.slice(0, 64) ?? null],
     );
-    if (isApiVersionCompatible(apiVersion)) {
+    const extensionTooOld = health.extensionCompatible === false;
+    if (isApiVersionCompatible(apiVersion) && !extensionTooOld) {
       await this.resume(apiVersion);
       return null;
     }
-    const reason =
-      `${API_INCOMPATIBLE_REASON}: расширение 1С сообщает версию API «${shown(apiVersion)}»` +
-      `${extensionVersion ? ` (расширение ${shown(extensionVersion)})` : ''}, POS поддерживает версию ` +
-      `${ONEC_SUPPORTED_API_MAJOR}. Обмен с 1С приостановлен, данные не потеряны; обновите backend POS или ` +
-      'расширение 1С (05 ONEC-095).';
+    const min = typeof health.extensionMinVersion === 'string' ? shown(health.extensionMinVersion) : null;
+    const reason = !isApiVersionCompatible(apiVersion)
+      ? `${API_INCOMPATIBLE_REASON}: расширение 1С сообщает версию API «${shown(apiVersion)}»` +
+        `${extensionVersion ? ` (расширение ${shown(extensionVersion)})` : ''}, POS поддерживает версию ` +
+        `${ONEC_SUPPORTED_API_MAJOR}. Обмен с 1С приостановлен, данные не потеряны; обновите backend POS или ` +
+        'расширение 1С (05 ONEC-095).'
+      : `${API_INCOMPATIBLE_REASON}: версия расширения 1С ОС_API «${shown(extensionVersion ?? '')}» ниже ` +
+        `минимальной «${min ?? '—'}» (ONEC_OSAPI_MIN_VERSION). Обмен с 1С приостановлен, данные не потеряны; ` +
+        'обновите расширение 1С (05 ONEC-095).';
     const r = await this.db.query<{ entity: SyncEntity }>(
       `UPDATE sync_state SET paused = true, paused_reason = $1, updated_at = now()
         WHERE (NOT paused OR paused_reason LIKE $2) AND paused_reason IS DISTINCT FROM $1
@@ -126,6 +138,7 @@ export class OnecApiCompatibility {
       ?.onecApiIncompatible({
         apiVersion: shown(apiVersion),
         extensionVersion: extensionVersion && shown(extensionVersion),
+        ...(isApiVersionCompatible(apiVersion) && extensionTooOld ? { extensionMinVersion: min ?? '—' } : {}),
       })
       .catch((err: unknown) => this.opts.log?.error({ err }, 'sync.api_compat.alert_failed'));
     return { reason };

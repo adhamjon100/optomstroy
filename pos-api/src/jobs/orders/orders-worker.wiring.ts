@@ -11,6 +11,9 @@ import {
 import type { CartReader, NotificationsPort, PaymentsPort } from '../../common/ports/index.js';
 import { createDatabase } from '../../db/database.js';
 import type { OnecGateway } from '../../integrations/onec/onec-gateway.js';
+import { OnecOsApiGateway } from '../../integrations/onec/onec-osapi.gateway.js';
+import { parseUuidList } from '../../common/config/env.schema.js';
+import { createOsApiOrderWarehousePicker } from '../../orders/worker/osapi-order-warehouse.js';
 import { NotificationsRepository } from '../../notifications/center/notifications.repository.js';
 import { NotificationsPortService } from '../../notifications/center/notifications-port.service.js';
 import { OrderDependencyNotifier } from '../../orders/worker/order-dependency.notifier.js';
@@ -18,6 +21,8 @@ import { OrderOnecResultsHandler } from '../../orders/worker/order-onec-results.
 import { parseOnecOrderDocument } from '../../orders/order-projection.js';
 import { OrderStatusSyncHandler } from '../../orders/worker/order-status-sync.handler.js';
 import { OnecOutboxDelivery } from '../../sync/outbox/onec-outbox.delivery.js';
+import { OnecApiCompatibility } from '../../sync/alerts/onec-api-compat.js';
+import { OsApiVersionGuard, type OsApiWritePause } from '../../sync/alerts/osapi-version-guard.js';
 import type { OutboxDeliveryPort } from '../outbox/outbox-delivery.port.js';
 import type { OutboxDispatcherHooks } from '../outbox/outbox-dispatcher.js';
 import type { SyncEntityHandler } from '../sync/sync-handler.js';
@@ -30,6 +35,10 @@ export interface OrdersWorkerWiringOptions {
     | 'ONEC_TIMEOUT_MS'
     | 'ONEC_SYNC_CHECK_TIMEOUT_MS'
     | 'ONEC_OSAPI_WRITE_ORDERS'
+    | 'ONEC_OSAPI_ORDERS_CHANGED_SINCE'
+    | 'ONEC_OSAPI_FULL_RELOAD_HOURS'
+    | 'ONEC_OSAPI_AUTO_WAREHOUSE'
+    | 'ONEC_OSAPI_WAREHOUSES'
     | 'OUTBOX_MAX_AGE_HOURS'
   >;
   readonly pool: pg.Pool;
@@ -42,6 +51,11 @@ export interface OrdersWorkerWiringOptions {
   readonly cart?: CartReader | null;
   /** Порт платежей (аннулирование неполученных при отмене/отказе 1С). */
   readonly payments?: PaymentsPort | null;
+  /**
+   * Пауза записи по версии расширения ОС_API (`SyncWorkerWiring.osApiWritePause` = `OsApiVersionGuard` в `os_api`): при
+   * паузе `order/create` не уходит в 1С. Нет — в `os_api` с записью заказов создаётся своя проверка над тем же шлюзом.
+   */
+  readonly writePause?: OsApiWritePause;
 }
 
 export interface OrdersWorkerWiring {
@@ -117,6 +131,18 @@ export function createOrdersWorkerWiring(o: OrdersWorkerWiringOptions): OrdersWo
                 orderCustomerPhone: true,
                 // Хвост заказов до включения записи (или после простоя) сам в 1С не уходит — ждёт ручного повтора.
                 parkStaleAfterMs: o.config.OUTBOX_MAX_AGE_HOURS * 3_600_000,
+                // Версия расширения ниже ONEC_OSAPI_MIN_VERSION (пауза обмена) — заказ в 1С не отправляется.
+                writePause: o.writePause ?? new OsApiVersionGuard(o.gateway, new OnecApiCompatibility(o.pool), { log }),
+                // Склад черновика без ссылки 1С: первый склад ONEC_OSAPI_WAREHOUSES, где по реплике остатков хватает
+                // всех строк (без запросов в 1С); не нашёлся — заказ паркуется, как прежде.
+                ...(o.config.ONEC_OSAPI_AUTO_WAREHOUSE === true
+                  ? {
+                      orderWarehouse: createOsApiOrderWarehousePicker(
+                        o.pool,
+                        parseUuidList(o.config.ONEC_OSAPI_WAREHOUSES),
+                      ),
+                    }
+                  : {}),
               }
             : {}),
         })
@@ -133,6 +159,18 @@ export function createOrdersWorkerWiring(o: OrdersWorkerWiringOptions): OrdersWo
         // заказ). Не больше 200 заказов за прогон, пакеты по 50, только заказы последних 30 дней; порядок
         // `onec_last_sync_at NULLS FIRST` обходит открытые заказы по кругу.
         ...(o.config.ONEC_MODE === 'os_api' ? { maxOrders: 200, batchSize: 50, recentDays: 30 } : {}),
+        // Лента изменённых заказов (`GET /orders?changedSince=`): `GET /orders/{id}` — только по изменённым, ещё не
+        // подтверждённым и ждущим отгрузки; полный обход — раз в ONEC_OSAPI_FULL_RELOAD_HOURS.
+        ...(o.config.ONEC_MODE === 'os_api' &&
+        o.config.ONEC_OSAPI_ORDERS_CHANGED_SINCE === true &&
+        o.gateway instanceof OnecOsApiGateway
+          ? {
+              changeFeed: {
+                orderChanges: o.gateway.orderChanges.bind(o.gateway),
+                fullEveryMs: o.config.ONEC_OSAPI_FULL_RELOAD_HOURS * 3_600_000,
+              },
+            }
+          : {}),
       })
     : undefined;
 

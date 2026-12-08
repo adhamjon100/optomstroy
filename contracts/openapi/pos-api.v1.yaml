@@ -18601,6 +18601,27 @@ components:
               minimum: 0
             overSla:
               type: boolean
+        onecVersion:
+          type: object
+          description: 'Только полный ответ (sync.runs.read): версии 1С последней проверки (sync_node_state). В ONEC_MODE=os_api — ещё minVersion/testedVersion (ONEC_OSAPI_MIN_VERSION/ONEC_OSAPI_TESTED_VERSION) и status: below_min — обмен приостановлен, above_tested — версия новее проверенной (предупреждение, обмен идёт), unknown — версия не названа.'
+          properties:
+            apiVersion:
+              type: string
+              nullable: true
+            extensionVersion:
+              type: string
+              nullable: true
+            minVersion:
+              type: string
+            testedVersion:
+              type: string
+            status:
+              type: string
+              enum:
+              - ok
+              - below_min
+              - above_tested
+              - unknown
     SyncTrigger:
       type: string
       enum:

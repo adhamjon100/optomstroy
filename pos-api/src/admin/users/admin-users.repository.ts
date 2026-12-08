@@ -26,6 +26,13 @@ export interface AdminUserRecord {
   readonly rowVersion: number;
 }
 
+/** Активный сотрудник POS для сверки с сотрудниками 1С. */
+export interface ActiveStaffRow {
+  readonly id: string;
+  readonly phoneE164: string | null;
+  readonly roles: readonly RoleCode[];
+}
+
 export interface AdminUserFilter {
   readonly q?: string;
   readonly role?: RoleCode;
@@ -213,6 +220,43 @@ export class AdminUsersRepository {
       .where(and(eq(userInvitations.phoneE164, phoneE164), eq(userInvitations.status, 'pending')))
       .returning({ id: userInvitations.id });
     return rows.map((r) => r.id);
+  }
+
+  /**
+   * Прочие активные администраторы (кроме `exceptId`) под `FOR UPDATE OF u` — их число. Защита «последний активный
+   * администратор» блокировки системой: строки держатся до конца транзакции, параллельная блокировка их ждёт.
+   */
+  async lockOtherActiveAdmins(exceptId: string, ex: DbExecutor): Promise<number> {
+    const res = await ex.execute<{ id: string }>(sql`
+      SELECT u.id FROM users u
+        JOIN user_roles ur ON ur.user_id = u.id AND ur.revoked_at IS NULL
+        JOIN roles r ON r.id = ur.role_id
+       WHERE r.code = 'admin' AND u.status = 'active' AND u.kind = 'staff' AND u.deleted_at IS NULL
+         AND u.id <> ${exceptId}::uuid
+       ORDER BY u.id
+         FOR UPDATE OF u`);
+    return res.rows.length;
+  }
+
+  /**
+   * Активные сотрудники POS для сверки с 1С (`users.onec_staff_sync`): `kind=staff`, `status=active`, не удалены;
+   * технические пользователи планшетов (`kind=kiosk`) и клиенты не входят. Только чтение.
+   */
+  async activeStaffForOnecSync(ex: DbExecutor = this.db): Promise<ActiveStaffRow[]> {
+    const res = await ex.execute<{ id: string; phone_e164: string | null; role: RoleCode | null }>(sql`
+      SELECT u.id, u.phone_e164, r.code AS role
+        FROM users u
+        LEFT JOIN user_roles ur ON ur.user_id = u.id AND ur.revoked_at IS NULL
+        LEFT JOIN roles r ON r.id = ur.role_id
+       WHERE u.kind = 'staff' AND u.status = 'active' AND u.deleted_at IS NULL
+       ORDER BY u.id`);
+    const byId = new Map<string, { id: string; phoneE164: string | null; roles: RoleCode[] }>();
+    for (const r of res.rows) {
+      const row = byId.get(r.id) ?? { id: r.id, phoneE164: r.phone_e164, roles: [] };
+      if (r.role) row.roles.push(r.role);
+      byId.set(r.id, row);
+    }
+    return [...byId.values()];
   }
 
   /** Активные владельцы (уведомления о выдаче аварийного кода, 09 §6.13). */

@@ -381,6 +381,7 @@ export class CatalogFullLoadService {
     counts: Map<SyncEntity, EntityCounts>,
   ): Promise<number> {
     const src = req.source;
+    if (src.readChanged) return this.loadChanged(req, runIdFor, counts);
     if (!src.versions || !src.fetchByKeys) return this.loadFull(req, runIdFor, counts);
     let pages = 0;
     for (const { kind, table } of ENTITY_READS[req.entity]) {
@@ -435,6 +436,42 @@ export class CatalogFullLoadService {
           }
         });
       }
+    }
+    return pages;
+  }
+
+  /**
+   * Инкремент по дате изменения (`source.readChanged`, ОС_API `changedSince`): набор с частичной выгрузкой —
+   * применяются только изменённые объекты, сверка количества и пометка не встреченных (SYNC-003/SYNC-006) НЕ
+   * выполняются (иначе не попавшие в выгрузку считались бы удалёнными); удалённые в 1С приходят с `deletionMark`.
+   * Набор без инкремента (`null`) читается целиком со сверкой, как при полной загрузке. Ни один набор сущности не
+   * поддерживает инкремент — прежний путь `loadFull`.
+   */
+  private async loadChanged(
+    req: CatalogLoadRequest,
+    runIdFor: (e: SyncEntity) => Promise<string>,
+    counts: Map<SyncEntity, EntityCounts>,
+  ): Promise<number> {
+    const src = req.source;
+    const reads = ENTITY_READS[req.entity];
+    const plans: (AsyncIterable<CatalogReadPage> | null)[] = [];
+    for (const r of reads) plans.push((await src.readChanged?.(r.kind)) ?? null);
+    if (plans.every((x) => x === null)) return this.loadFull(req, runIdFor, counts);
+    let pages = 0;
+    for (const [i, { kind, table }] of reads.entries()) {
+      const state = newApplyState();
+      const changed = plans[i];
+      const source = changed ?? (src.readPages ? src.readPages(kind, 0) : asPages(src.read(kind)));
+      for await (const page of source) {
+        pages += 1;
+        await this.inTx(runIdFor, counts, async (scope) => {
+          await this.applier.applyItems(scope, state, page.items, true);
+          await refreshCatalogDerived(scope.client, state, { counters: false });
+        });
+      }
+      if (!changed) await this.reconcileTable(req, kind, table, runIdFor, counts, state);
+      if (state.dirty.counters)
+        await this.inTx(runIdFor, counts, (scope) => refreshCatalogDerived(scope.client, state));
     }
     return pages;
   }

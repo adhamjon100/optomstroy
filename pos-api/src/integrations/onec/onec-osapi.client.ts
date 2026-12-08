@@ -227,6 +227,65 @@ export interface OsApiCustomer {
   readonly inactive?: boolean;
 }
 
+/**
+ * Взаиморасчёты с покупателем `GET /customers/{id}/balance` (ОС_API 0.2.7+, Module.bsl 0.2.64 `РасчетыКлиента`):
+ * РН.РасчетыСПокупателями (типы «Долг» и «Аванс»), суммы в валюте учёта. `balance` > 0 — клиент должен, < 0 —
+ * аванс. Просрочки, сроков оплаты, лимита и документов-оснований в ответе нет.
+ */
+export interface OsApiCustomerBalance {
+  readonly customerId: string | null;
+  readonly balance: number | string;
+  readonly debt?: number | string;
+  readonly advance?: number | string;
+  readonly contracts?: readonly {
+    readonly contractId: string | null;
+    readonly balance: number | string;
+    readonly debt?: number | string;
+    readonly advance?: number | string;
+  }[];
+  readonly orders?: readonly {
+    readonly orderId: string | null;
+    readonly contractId: string | null;
+    readonly balance: number | string;
+    readonly debt?: number | string;
+    readonly advance?: number | string;
+  }[];
+  /** `ТекущаяДатаСеанса()` 1С — локальное время без зоны. */
+  readonly calculatedAt?: string | null;
+}
+
+/**
+ * Бонусные баллы клиента `GET /customers/{id}/bonus` (ОС_API 0.2.8+, Module.bsl 0.2.64 `ОС_БаллыКлиента`):
+ * РН.БонусныеБаллы (Начислено − КСписанию, не меньше 0) по дисконтным картам клиента без пометки удаления.
+ */
+export interface OsApiCustomerBonus {
+  readonly customerId: string | null;
+  readonly balance: number | string;
+  readonly cards?: readonly {
+    readonly cardId: string | null;
+    readonly cardKindId: string | null;
+    readonly code: string;
+    readonly balance: number | string;
+  }[];
+}
+
+/**
+ * Сотрудник `GET /employees` (ОС_API 0.1.4+, Module.bsl 0.2.64 `СписокСотрудников`): Справочник.Сотрудники без
+ * помеченных на удаление и групп. `inactive` — реквизит «Недействителен» (если его нет в конфигурации — `false`);
+ * `phones` — номера `996XXXXXXXXX` из контактной информации сотрудника и его физлица (`НомерКыргызстана`).
+ * Должность и подразделение — из кадрового регистра, если он есть. Ответ содержит ПДн: в журнал не пишется.
+ */
+export interface OsApiEmployee {
+  readonly id: string | null;
+  readonly name?: string;
+  readonly code?: string;
+  readonly inactive?: boolean;
+  readonly phones?: readonly string[];
+  readonly position?: string;
+  readonly departmentId?: string | null;
+  readonly department?: string;
+}
+
 export interface OsApiList<T> {
   readonly items: readonly T[];
 }
@@ -263,6 +322,9 @@ export const ONEC_OSAPI_DEFAULTS = {
   imagesTimeoutMs: 120_000,
   retry: { maxAttempts: 3, baseDelayMs: 500 },
 } as const;
+
+/** Предел `limit` списка заказов ОС_API (`СписокЗаказов`: не больше 500). */
+export const OSAPI_ORDERS_LIST_MAX = 500;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -322,8 +384,13 @@ export class OnecOsApiClient {
   warehouses(opts?: OnecCallOptions): Promise<OsApiList<OsApiWarehouse>> {
     return this.list('osapi:/warehouses', '/warehouses', undefined, opts);
   }
-  items(opts?: OnecCallOptions): Promise<OsApiList<OsApiItem>> {
-    return this.list('osapi:/items', '/items', undefined, opts);
+  /**
+   * Номенклатура и группы. `changedSince` (местное время 1С без зоны, `ГГГГ-ММ-ДДТЧЧ:ММ:СС`) — только изменённые с
+   * этого момента (Module.bsl 0.2.64 `Товары`: `Н.ДатаИзменения >= &ИзмененоС`; есть и в 0.2.9). Нераспознанную дату
+   * 1С молча игнорирует и отдаёт весь список — это безопасно (лишнее чтение, не пропуск).
+   */
+  items(opts?: OnecCallOptions, changedSince?: string): Promise<OsApiList<OsApiItem>> {
+    return this.list('osapi:/items', '/items', changedSince ? { changedSince } : undefined, opts);
   }
   characteristics(opts?: OnecCallOptions): Promise<OsApiList<OsApiCharacteristic>> {
     return this.list('osapi:/characteristics', '/characteristics', undefined, opts);
@@ -356,11 +423,38 @@ export class OnecOsApiClient {
     return this.json('getOrderStatus', `/orders/${id}`, undefined, opts, 'light');
   }
 
+  /**
+   * Заголовки заказов на продажу, изменённых с `changedSince` (`GET /orders?changedSince=&limit=`, Module.bsl 0.2.64
+   * `СписокЗаказов`: `З.ДатаИзменения >= &ИзмененоС`, без помеченных на удаление, новые по дате сверху; `limit` 1…500).
+   * Только чтение; строк, отгрузок и чеков в ответе нет — их даёт `GET /orders/{id}`.
+   */
+  changedOrders(changedSince: string, limit: number, opts?: OnecCallOptions): Promise<OsApiList<OsApiOrder>> {
+    const n = String(Math.max(1, Math.min(OSAPI_ORDERS_LIST_MAX, Math.trunc(limit))));
+    return this.list('getOrderStatusBatch', '/orders', { changedSince, limit: n }, opts);
+  }
+
   /** Покупатели 1С по телефону (`GET /customers?phone=`, сравнение по последним 9 цифрам — Module.bsl). */
   async customersByPhone(phone: string, opts?: OnecCallOptions): Promise<OsApiList<OsApiCustomer>> {
     const b = await this.json<OsApiList<OsApiCustomer>>('findCustomersByPhone', '/customers', { phone }, opts, 'light');
     if (!Array.isArray(b.items)) throw invalid('findCustomersByPhone', 'нет массива items');
     return b;
+  }
+
+  /** Долг и аванс покупателя (`GET /customers/{id}/balance`, только чтение); неизвестный id — 404. */
+  customerBalance(customerRef: string, opts?: OnecCallOptions): Promise<OsApiCustomerBalance> {
+    const id = this.uuidParam('getCustomerReceivables', customerRef);
+    return this.json('getCustomerReceivables', `/customers/${id}/balance`, undefined, opts, 'light');
+  }
+
+  /** Бонусные баллы покупателя (`GET /customers/{id}/bonus`, только чтение); неизвестный id — 404. */
+  customerBonus(customerRef: string, opts?: OnecCallOptions): Promise<OsApiCustomerBonus> {
+    const id = this.uuidParam('osapi:/customers/bonus', customerRef);
+    return this.json('osapi:/customers/bonus', `/customers/${id}/bonus`, undefined, opts, 'light');
+  }
+
+  /** Сотрудники с телефонами (`GET /employees`, только чтение; ОС_API 0.1.4+). */
+  employees(opts?: OnecCallOptions): Promise<OsApiList<OsApiEmployee>> {
+    return this.list('osapi:/employees', '/employees', undefined, opts);
   }
 
   /**
